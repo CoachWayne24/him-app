@@ -507,10 +507,10 @@ function EyeMark({ className }) {
   );
 }
 
-function PremiumAmbient({ noGrid, minimal } = {}) {
+function PremiumAmbient({ noGrid, minimal, realTexture } = {}) {
   return (
     React.createElement(React.Fragment, null
-      , React.createElement('div', { className: `hp-carbon ${noGrid ? "hp-carbon-blacktop" : ""}`,} )
+      , React.createElement('div', { className: `hp-carbon ${noGrid ? "hp-carbon-blacktop" : ""} ${realTexture ? "hp-carbon-realtexture" : ""}`,} )
       , !minimal && React.createElement('div', { className: "hp-rays",} )
       , !minimal && React.createElement('div', { className: "hp-particles",}
         , Array.from({ length: 22 }).map((_, i) => (
@@ -7600,6 +7600,35 @@ function App() {
             radial-gradient(ellipse at 50% 8%, rgba(0,0,0,0), rgba(0,0,0,0.7) 78%);
           background-size: 100% 100%;
         }
+        /* Home only — the real Coach HQ blacktop grain texture, tiled, instead of
+           the flat gradient approximation above. Opt-in via realTexture prop,
+           so Coach HQ's own PremiumAmbient call is completely unaffected. */
+        .hp-carbon.hp-carbon-realtexture {
+          background-color: #0a0908;
+          background-image:
+            linear-gradient(to bottom,
+              rgba(255,255,255,0) 0px,
+              rgba(255,255,255,0.05) 60px,
+              rgba(255,255,255,0.075) 140px,
+              rgba(255,255,255,0.04) 210px,
+              rgba(255,255,255,0.015) 260px,
+              rgba(255,255,255,0) 300px,
+              rgba(255,255,255,0) 100%
+            ),
+            linear-gradient(to bottom,
+              rgba(0,0,0,0) 0px,
+              rgba(0,0,0,0) 380px,
+              rgba(0,0,0,0.12) 470px,
+              rgba(0,0,0,0.30) 560px,
+              rgba(0,0,0,0.50) 650px,
+              rgba(0,0,0,0.72) 730px,
+              rgba(0,0,0,1) 100%
+            ),
+            url("./home-blacktop-tile.png");
+          background-repeat: no-repeat, no-repeat, repeat;
+          background-position: top left, top left, top left;
+          background-size: 100% 100%, 100% 100%, 413px 75px;
+        }
         .hp-rays { position: fixed; top: -8%; left: 63%; width: 150vw; height: 150vw; z-index: -2; pointer-events: none; transform: translateX(-50%);
           background: conic-gradient(from 0deg, transparent 0deg, rgba(217,174,63,0.055) 6deg, transparent 22deg, transparent 165deg, rgba(217,174,63,0.045) 176deg, transparent 195deg, transparent 335deg, rgba(217,174,63,0.05) 350deg, transparent 360deg);
         }
@@ -7636,7 +7665,7 @@ function App() {
         .hp-home-menu-label:first-child { padding-top: 4px; }
         .hp-him-lockup { width: 330px; max-width: 100%; height: auto; display: block; }
 
-        .hp-timer-compact { position: relative; margin-top: 26px; width: 100%; background: linear-gradient(165deg, rgba(20,19,17,0.9), rgba(10,10,10,0.95));
+        .hp-timer-compact { position: relative; margin-top: 126px; width: 100%; background: linear-gradient(165deg, rgba(20,19,17,0.9), rgba(10,10,10,0.95));
           border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; padding: 14px 16px; }
         .hp-timer-row { display: flex; align-items: center; gap: 12px; }
         .hp-timer-digits { font-family: 'Space Mono', monospace; font-size: 26px; font-weight: 600; color: #F1EDE4; min-width: 78px; }
@@ -7646,7 +7675,7 @@ function App() {
         .hp-timer-expand-btn { background: transparent; border: none; color: #6B6255; font-size: 12px; padding: 6px; cursor: pointer; flex-shrink: 0; }
         .hp-timer-expanded { margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,255,255,0.08); }
 
-        .hp-tiles { display: flex; gap: 10px; margin-top: 16px; width: 100%; }
+        .hp-tiles { display: flex; gap: 10px; margin-top: 57px; width: 100%; }
         .hp-tile { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 9px; background: linear-gradient(165deg, rgba(20,19,17,0.9), rgba(10,10,10,0.95));
           border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; padding: 18px 8px 14px; cursor: pointer;
           transition: transform 0.16s ease, border-color 0.16s ease; }
@@ -8465,12 +8494,12 @@ function App() {
 
       , section === "home" && (
         React.createElement('div', { className: "home-premium",}
-          , React.createElement(PremiumAmbient, { noGrid: true, minimal: true,} )
+          , React.createElement(PremiumAmbient, { noGrid: true, minimal: true, realTexture: true,} )
 
           , React.createElement('div', { className: "hp-content",}
             , React.createElement('div', { className: "hp-hero",}
               , React.createElement('div', { className: "hp-hero-label",}, "Becoming")
-              , React.createElement('img', { className: "hp-him-lockup", src: "./him-lockup-v1.png", alt: "HIM.",} )
+              , React.createElement('img', { className: "hp-him-lockup", src: "./him-lockup-final.png", alt: "HIM.",} )
             )
 
             , React.createElement('div', { className: "hp-timer-card",}
