@@ -7604,30 +7604,7 @@ function App() {
            the flat gradient approximation above. Opt-in via realTexture prop,
            so Coach HQ's own PremiumAmbient call is completely unaffected. */
         .hp-carbon.hp-carbon-realtexture {
-          background-color: #0a0908;
-          background-image:
-            linear-gradient(to bottom,
-              rgba(255,255,255,0) 0px,
-              rgba(255,255,255,0.05) 60px,
-              rgba(255,255,255,0.075) 140px,
-              rgba(255,255,255,0.04) 210px,
-              rgba(255,255,255,0.015) 260px,
-              rgba(255,255,255,0) 300px,
-              rgba(255,255,255,0) 100%
-            ),
-            linear-gradient(to bottom,
-              rgba(0,0,0,0) 0px,
-              rgba(0,0,0,0) 380px,
-              rgba(0,0,0,0.12) 470px,
-              rgba(0,0,0,0.30) 560px,
-              rgba(0,0,0,0.50) 650px,
-              rgba(0,0,0,0.72) 730px,
-              rgba(0,0,0,1) 100%
-            ),
-            url("./home-blacktop-tile.png");
-          background-repeat: no-repeat, no-repeat, repeat;
-          background-position: top left, top left, top left;
-          background-size: 100% 100%, 100% 100%, 413px 75px;
+          background-color: #000000;
         }
         .hp-rays { position: fixed; top: -8%; left: 63%; width: 150vw; height: 150vw; z-index: -2; pointer-events: none; transform: translateX(-50%);
           background: conic-gradient(from 0deg, transparent 0deg, rgba(217,174,63,0.055) 6deg, transparent 22deg, transparent 165deg, rgba(217,174,63,0.045) 176deg, transparent 195deg, transparent 335deg, rgba(217,174,63,0.05) 350deg, transparent 360deg);
@@ -7649,10 +7626,10 @@ function App() {
 
         .hp-about { position: relative; z-index: 2; margin: 0; background: transparent; border: none; color: #8F8368; font-size: 11px; padding: 4px 8px; }
 
-        /* Brand moment: restrained authority via scale/contrast/breathing room only —
-           no glow, no drop-shadow, no ambient burst, no animation. */
-        .hp-hero { position: relative; margin: 33px 0 4px; display: flex; flex-direction: column; align-items: center; }
-        .hp-hero-label { font-family: 'Anton', sans-serif; font-weight: 400; letter-spacing: 0.3em; text-transform: uppercase; color: #A79E8E; font-size: clamp(13px, 2.6vh, 16px); margin-bottom: 2px; }
+        /* Brand moment: single locked hero asset — Becoming + HIM. + environment
+           are baked into one image now. No separate label, no separate lockup,
+           no CSS treatment behind it. */
+        .hp-hero-image { display: block; width: 100%; height: auto; margin: 33px 0 0; }
         .hp-menu-status { font-family: 'Space Mono', monospace; font-size: 10px; letter-spacing: 0.05em; color: #8F8368; padding: 6px 8px 2px; }
         .hp-home-menu { position: fixed; top: calc(env(safe-area-inset-top, 0px) + 52px); right: 20px; left: 20px; max-width: 460px; margin: 0 auto;
           overflow: hidden; max-height: 0; opacity: 0; pointer-events: none; z-index: 40;
@@ -7663,9 +7640,8 @@ function App() {
         .hp-home-menu.open { max-height: 420px; opacity: 1; padding: 10px 12px; pointer-events: auto; }
         .hp-home-menu-label { font-family: 'Space Mono', monospace; font-size: 10px; letter-spacing: 0.1em; text-transform: uppercase; color: #6B6255; padding: 10px 8px 4px; }
         .hp-home-menu-label:first-child { padding-top: 4px; }
-        .hp-him-lockup { width: 330px; max-width: 100%; height: auto; display: block; }
 
-        .hp-timer-compact { position: relative; margin-top: 126px; width: 100%; background: linear-gradient(165deg, rgba(20,19,17,0.9), rgba(10,10,10,0.95));
+        .hp-timer-compact { position: relative; margin-top: 41px; width: 100%; background: linear-gradient(165deg, rgba(20,19,17,0.9), rgba(10,10,10,0.95));
           border: 1px solid rgba(255,255,255,0.08); border-radius: 16px; padding: 14px 16px; }
         .hp-timer-row { display: flex; align-items: center; gap: 12px; }
         .hp-timer-digits { font-family: 'Space Mono', monospace; font-size: 26px; font-weight: 600; color: #F1EDE4; min-width: 78px; }
@@ -8497,10 +8473,7 @@ function App() {
           , React.createElement(PremiumAmbient, { noGrid: true, minimal: true, realTexture: true,} )
 
           , React.createElement('div', { className: "hp-content",}
-            , React.createElement('div', { className: "hp-hero",}
-              , React.createElement('div', { className: "hp-hero-label",}, "Becoming")
-              , React.createElement('img', { className: "hp-him-lockup", src: "./him-lockup-final.png", alt: "HIM.",} )
-            )
+            , React.createElement('img', { className: "hp-hero-image", src: "./home-hero-locked.png", alt: "Becoming HIM.",} )
 
             , React.createElement('div', { className: "hp-timer-card",}
               , React.createElement(QuickTimer, { large: true,} )
