@@ -8388,22 +8388,6 @@ function App() {
       , section === "home" && (
         React.createElement('div', { className: `hp-home-menu ${showHomeMenu ? "open" : ""}`,}
           , React.createElement('div', { className: "hp-home-menu-label",}, "Personalization")
-          , React.createElement('button', { className: "profile-settings-item", onClick: () => setShowHomeColors((s) => !s),}, "Accent Color" , showHomeColors ? " ▾" : " ▸")
-          , showHomeColors && homeAccentLoaded && (
-            React.createElement('div', { style: { padding: "8px 4px 6px" },}
-              , React.createElement('div', { className: "lock-note", style: { marginBottom: 10 },}, "This changes only this device's accent color — HIM's brand mark stays gold."                )
-              , React.createElement('div', { className: "team-color-swatch-row",}
-                , Object.keys(TEAM_THEMES).map((key) => {
-                    const t = TEAM_THEMES[key];
-                    const isActive = homeAccent ? (homeAccent.accent === t.accent && homeAccent.accentSoft === t.accentSoft) : key === "gold";
-                    return React.createElement('button', { key: key, className: `team-color-swatch ${isActive ? "active" : ""}`, title: t.label, onClick: () => (key === "gold" ? clearHomeColors() : setHomeColors(t.accent, t.accentSoft)),}
-                      , React.createElement('span', { style: { background: t.accent },} )
-                      , React.createElement('span', { style: { background: t.accentSoft },} )
-                    );
-                  })
-              )
-            )
-          )
           , React.createElement('button', { className: "profile-settings-item", onClick: () => { setShowHomeMenu(false); setBrandPreference(brandLabel === "her" ? "him" : "her"); },}, "Switch to "
               , brandLabel === "her" ? "HIM." : "HER."
           )
