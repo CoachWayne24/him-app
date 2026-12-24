@@ -6262,6 +6262,7 @@ function App() {
     // Not seeing the request isn't proof of anything. It stays listed until a fresh list says otherwise.
     if (!answered) {
       note({ note: status === "pending" ? (failure && failure.message) || `That request wasn't ${approve ? "approved" : "denied"}. Please try again.` : "We couldn't confirm whether that saved. Refresh the list before trying again." });
+      if ((await readPendingRequests(request.team_id)) === "not-coach") loadJoinRequests(request.team_id); // clears the list
       return;
     }
     note({});
