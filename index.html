@@ -6202,11 +6202,15 @@ function App() {
       setGoalLoaded(true);
     })();
     (async () => {
+      const blank = { name: "", position: "Guard", ageOrGrade: "", height: "", weight: "", photoUrl: "", avatarColor: "#F1EDE4", contact: "", parentEmail: _optionalChain([gSession, 'optionalAccess', _76 => _76.user, 'optionalAccess', _77 => _77.email]) || "", additionalParentEmails: [], shareStatsWithTeammates: false };
       try {
         const res = await window.storage.get(pKey("player-profile"));
-        const blank = { name: "", position: "Guard", ageOrGrade: "", height: "", weight: "", photoUrl: "", avatarColor: "#F1EDE4", contact: "", parentEmail: _optionalChain([gSession, 'optionalAccess', _76 => _76.user, 'optionalAccess', _77 => _77.email]) || "", additionalParentEmails: [], shareStatsWithTeammates: false };
         setProfile(res && res.value ? { ...blank, ...JSON.parse(res.value) } : blank);
-      } catch (e63) {}
+      } catch (e63) {
+        // Nothing saved for this player yet (or it could not be read). Start blank so a new
+        // player never keeps the previous player's name, parent code or parent emails.
+        setProfile({ ...blank, parentEmail: "" });
+      }
       setProfileLoaded(true);
     })();
     (async () => {
