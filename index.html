@@ -5355,9 +5355,18 @@ async function readRaw(key, shared) {
   catch (e) { if (e && e.code === "HIM_STORAGE_KEY_MISSING") return null; throw e; }
 }
 
-// Only a complete-looking address may get a parent record, never a half-typed one.
+// Only a complete, well-formed address may get a parent record, never a half-typed one.
+// This checks spelling only. It doesn't prove who owns the address.
 function isCompleteEmail(email) {
-  return email.length <= 254 && /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)*\.[^\s@.]{2,}$/.test(email);
+  const parts = email.split("@");
+  if (email.length > 254 || parts.length !== 2) return false;
+  const [local, domain] = parts;
+  if (local.length > 64 || !/^[a-z0-9!#$%&'*+/=?^_`{|}~-]+(\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*$/i.test(local)) return false;
+  const labels = domain.split(".");
+  const ending = labels[labels.length - 1];
+  return labels.length >= 2
+    && labels.every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/i.test(l))
+    && (/^[a-z]{2,63}$/i.test(ending) || /^xn--[a-z0-9-]*[a-z0-9]$/i.test(ending));
 }
 
 const DEFAULT_PROGRAM = { week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 };
