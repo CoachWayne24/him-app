@@ -5396,23 +5396,28 @@ function App() {
   // A piece has no entry while a save is unfinished or failed, so it can't be shared.
   const savedCopies = useRef({});
   const saveTurn = useRef(0);
+  const blankProfile = useRef({}); // defaults for fields a saved profile doesn't have
+  const photoTurn = useRef(0); // newest photo choice; switching players cancels it
   const lastSaveOf = useRef({}); // newest save started for each key; only that one can confirm it
   const shareTurn = useRef(0);
   const shareWrites = useRef(Promise.resolve());
   const [shareCheck, setShareCheck] = useState(0); // re-runs sharing once a save is confirmed
   const turnShown = saveTurn.current; // which saves this render's data includes
-  const saveAndConfirm = async (key, next, shared) => {
-    const turn = ++saveTurn.current;
-    const copyKey = `${shared ? "shared:" : ""}${key}`;
-    lastSaveOf.current[copyKey] = turn;
+  const startSave = (copyKey) => {
+    lastSaveOf.current[copyKey] = ++saveTurn.current;
     delete savedCopies.current[copyKey];
+    return saveTurn.current;
+  };
+  const saveAndConfirm = async (key, next, shared, started) => {
+    const copyKey = `${shared ? "shared:" : ""}${key}`;
+    const turn = started || startSave(copyKey);
     try {
       const raw = next === null ? null : JSON.stringify(next);
       if (raw === null) await window.storage.delete(key, shared);
       else await window.storage.set(key, raw, shared);
       const now = await readRaw(key, shared);
-      if (now !== raw || turn !== lastSaveOf.current[copyKey]) return false;
-      savedCopies.current[copyKey] = raw;
+      if (now !== raw) return false;
+      if (turn === lastSaveOf.current[copyKey]) savedCopies.current[copyKey] = raw;
       setShareCheck((n) => n + 1);
       return true;
     } catch (e) { return false; }
@@ -6201,6 +6206,9 @@ function App() {
     const gen = ++playerLoadGen.current;
     const live = () => gen === playerLoadGen.current;
     setPlayerScope({ gen, id: activeProfileId, ready: {}, bad: {} });
+    photoTurn.current++;
+    setPhotoUploading(false);
+    setPhotoUploadError("");
     const isList = Array.isArray;
     const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
     const orNull = (check) => (v) => v === null || check(v);
@@ -6231,6 +6239,7 @@ function App() {
     load("goal", [read(pKey("personal-goal"), orNull(isObject), null), read(pKey("goal-history"), isList, [])],
       (goal, history) => { setPersonalGoal(goal.value); setGoalHistory(history.value); });
     const blank = { name: "", position: "Guard", ageOrGrade: "", height: "", weight: "", photoUrl: "", avatarColor: "#F1EDE4", contact: "", parentEmail: _optionalChain([gSession, 'optionalAccess', _76 => _76.user, 'optionalAccess', _77 => _77.email]) || "", additionalParentEmails: [], shareStatsWithTeammates: false };
+    blankProfile.current = blank;
     // No saved profile: start blank, never with the previous player's name, code or parent emails.
     load("profile", [read(pKey("player-profile"), isObject, null)],
       (r) => setProfile(r.found ? { ...blank, ...r.value } : { ...blank, parentEmail: "" }));
@@ -6422,33 +6431,77 @@ function App() {
     persistPersonalGoal(null);
   };
 
-  const persistProfile = async (next) => {
-    const withCode = next.parentCode ? next : { ...next, parentCode: Math.random().toString(36).slice(2, 8).toUpperCase() };
-    if (!(await savePlayerData("profile", "player-profile", withCode, setProfile))) return;
-    if (playerScope.gen !== playerLoadGen.current) return;
-    if (withCode.name && withCode.name.trim()) {
-      const trimmed = withCode.name.trim();
-      const current = deviceProfiles.find((p) => p.id === activeProfileId);
-      if (current && current.label !== trimmed) {
-        const nextProfiles = deviceProfiles.map((p) => (p.id === activeProfileId ? { ...p, label: trimmed } : p));
-        setDeviceProfiles(nextProfiles);
-        try { await window.storage.set("device-profiles", JSON.stringify({ profiles: nextProfiles, activeId: activeProfileId })); } catch (e84) {}
+  // Profile edits save only the fields that changed, one at a time, on top of what storage
+  // really holds. An edit that failed is undone, so a later edit can never save it by accident.
+  const profileWrites = useRef(Promise.resolve());
+  const waitingEdits = useRef([]);
+  const patchProfile = (patch) => {
+    if (!isConfirmed("profile")) { alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return; }
+    const gen = playerScope.gen, id = activeProfileId, key = pKey("player-profile");
+    const live = () => gen === playerLoadGen.current;
+    if (!live()) return;
+    const edit = { gen, patch };
+    const turn = startSave(key);
+    waitingEdits.current.push(edit);
+    setProfile((prev) => ({ ...prev, ...patch }));
+    const show = (stored) => setProfile(waitingEdits.current.filter((e) => e.gen === gen).reduce((all, e) => ({ ...all, ...e.patch }), stored));
+    const stored = async () => {
+      const raw = await readRaw(key);
+      const saved = raw === null ? { parentEmail: "" } : JSON.parse(raw);
+      if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("unreadable profile");
+      return { raw, profile: { ...blankProfile.current, ...saved } };
+    };
+    const save = async () => {
+      let next = null, saved = false;
+      try {
+        next = { ...(await stored()).profile, ...patch };
+        if (!next.parentCode) next.parentCode = Math.random().toString(36).slice(2, 8).toUpperCase();
+        saved = await saveAndConfirm(key, next, false, turn);
+      } catch (e) {}
+      waitingEdits.current = waitingEdits.current.filter((e) => e !== edit);
+      if (!live()) return;
+      if (!saved) {
+        try {
+          const now = await stored();
+          if (!live()) return;
+          saveTurn.current++; // anything built from the undone edit is out of date
+          if (turn === lastSaveOf.current[key]) savedCopies.current[key] = now.raw;
+          show(now.profile);
+          setShareCheck((n) => n + 1);
+        } catch (e) {}
+        alert("That change couldn't be saved, so it was undone. Please try again.");
+        return;
       }
-    }
+      show(next);
+      const trimmed = (next.name || "").trim();
+      const current = deviceProfiles.find((p) => p.id === id);
+      if (trimmed && current && current.label !== trimmed) {
+        const nextProfiles = deviceProfiles.map((p) => (p.id === id ? { ...p, label: trimmed } : p));
+        setDeviceProfiles(nextProfiles);
+        try { await window.storage.set("device-profiles", JSON.stringify({ profiles: nextProfiles, activeId: id })); } catch (e84) {}
+      }
+    };
+    profileWrites.current = profileWrites.current.then(save).catch(() => {});
   };
-  const latestProfile = useRef(profile);
-  latestProfile.current = profile;
+  const persistProfile = (next) => {
+    const patch = {};
+    Object.keys(next).forEach((k) => { if (next[k] !== profile[k]) patch[k] = next[k]; });
+    if (Object.keys(patch).length) patchProfile(patch);
+  };
   const [photoUploading, setPhotoUploading] = useState(false);
   const [photoUploadError, setPhotoUploadError] = useState("");
   const handlePhotoFile = (file) => {
     if (!file) return;
     setPhotoUploadError("");
     setPhotoUploading(true);
-    const startedGen = playerLoadGen.current;
+    const turn = ++photoTurn.current;
+    const current = () => turn === photoTurn.current; // a replaced or cancelled photo does nothing
     const reader = new FileReader();
     reader.onload = () => {
+      if (!current()) return;
       const img = new Image();
       img.onload = () => {
+        if (!current()) return;
         const maxDim = 480;
         let { width, height } = img;
         if (width > height && width > maxDim) { height = Math.round(height * (maxDim / width)); width = maxDim; }
@@ -6462,18 +6515,13 @@ function App() {
           setPhotoUploading(false);
           return;
         }
-        if (startedGen !== playerLoadGen.current) {
-          setPhotoUploadError("You switched players, so that photo wasn't saved. Please choose it again.");
-          setPhotoUploading(false);
-          return;
-        }
-        persistProfile({ ...latestProfile.current, photoUrl: resized }); // keeps edits made while the photo loaded
+        patchProfile({ photoUrl: resized });
         setPhotoUploading(false);
       };
-      img.onerror = () => { setPhotoUploadError("Couldn't read that image — try a different file."); setPhotoUploading(false); };
+      img.onerror = () => { if (!current()) return; setPhotoUploadError("Couldn't read that image — try a different file."); setPhotoUploading(false); };
       img.src = reader.result;
     };
-    reader.onerror = () => { setPhotoUploadError("Couldn't read that file."); setPhotoUploading(false); };
+    reader.onerror = () => { if (!current()) return; setPhotoUploadError("Couldn't read that file."); setPhotoUploading(false); };
     reader.readAsDataURL(file);
   };
   const persistMySubmissionIds = (next) => savePlayerData("submissions", "my-submission-ids", next, setMySubmissionIds);
