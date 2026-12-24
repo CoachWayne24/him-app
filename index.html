@@ -6936,6 +6936,16 @@ function App() {
       if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("missing or unreadable player");
       return saved;
     };
+    // Every player on the device has to be accounted for: each planned one is still listed, and
+    // nobody outside the plan has the old code or one of the new ones. Otherwise stay on hold.
+    const checkEveryone = async () => {
+      const list = await readRaw("device-profiles");
+      const listed = new Set([...deviceProfiles, ...(list === null ? [] : JSON.parse(list).profiles)].map((p) => p.id));
+      if (!Object.keys(plan.codes).every((id) => listed.has(id))) throw new Error("planned player not listed");
+      const used = [plan.oldCode, ...Object.values(plan.codes)];
+      if ((await readPlayers()).some((p) => !(p.id in plan.codes) && used.some((c) => sameParentCode(p.saved.parentCode, c)))) throw new Error("player outside the plan");
+    };
+    await checkEveryone();
     const planned = [];
     for (const id of Object.keys(plan.codes)) {
       const saved = await readPlanned(id);
@@ -6951,6 +6961,7 @@ function App() {
     await clearOldCards([...(left === null ? [] : JSON.parse(left)), { oldCode: plan.oldCode, emails: plan.emails }], put);
     await put(`parent-share:${plan.oldCode}`, null, true);
     for (const id of Object.keys(plan.codes)) if ((await readPlanned(id)).parentCode !== plan.codes[id]) throw new Error("code not saved");
+    await checkEveryone();
     await put("parent-code-repair", null);
   };
   // Clears only cards made under a retired code. A damaged list can't be checked, so it's left alone
