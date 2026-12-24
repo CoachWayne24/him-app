@@ -31,7 +31,14 @@ ALTER TABLE public.event_rsvps
 -- id,team_id,title,event_type,start_time,location,yes,no,mine plus
 -- mine_revision (canonical positive decimal bigint string, null iff no own
 -- reply), rsvp_proof (opaque URL-safe payload.MAC), rsvp_proof_expires_at_ms.
--- Guard duplicates/orphans and complete exact counts; no false zero on partial.
+-- Match #9 revised current-member-only counts. Preserve departed-member
+-- response history; exclude it from current-member aggregate and validation.
+-- Guard duplicates/invalid responses among current members; no false zero.
+-- Membership ID/epoch on re-admission must prevent prior responses/proofs
+-- silently representing a new membership; resolve historical rows in the
+-- reviewed server contract before activation. Do not delete old rows.
+-- A complete envelope may contain a malformed presentation row: no write
+-- proof is usable from a partial client view; all mutations remain held.
 -- Proof MAC over version, actor, team, event ID/generation, member ID/epoch,
 -- role, base revision, issue and expiry server timestamps. Proposed 120s
 -- TTL. Key held securely by server, not returned/logged or frontend config.
