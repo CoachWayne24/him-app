@@ -1693,6 +1693,249 @@ function Linkify({ text }) {
   );
 }
 
+// Calendar (.ics) reading. Parser and structure checks by ChatGPT (#10), with real time zones accepted.
+function himImportPreview(ics, team, existing) {
+  if(typeof ics!=="string" || ics.length>1000000 || !team) throw Error("Invalid calendar or team");
+  const lines=ics.replace(/^\uFEFF/,"").replace(/\r\n/g,"\n").replace(/\r/g,"\n").replace(/\n[ \t]/g,"").split("\n");
+  const first=lines.find(x=>x.trim()), last=[...lines].reverse().find(x=>x.trim());
+  if(first?.toUpperCase()!=="BEGIN:VCALENDAR"||last?.toUpperCase()!=="END:VCALENDAR") throw Error("Expected an .ics calendar");
+  const seen=new Map(existing.filter(x=>x.team===team&&x.uid).map(x=>[x.uid,{...x}]));
+  const pending=new Map(), out=[];
+  const val=(p)=>p?.v.replace(/\\([nN,;\\])/g,(_,c)=>c.toLowerCase()==="n"?"\n":c);
+  const date=(p)=>{
+    const m=/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/.exec(p?.v??"");
+    if(!m) throw Error("Unsupported or missing date/time");
+    const [y,mo,d,h,min,s]=m.slice(1,7).map(Number);
+    const utc=Date.UTC(y,mo-1,d,h,min,s), a=new Date(utc);
+    if(a.getUTCFullYear()!==y||a.getUTCMonth()!==mo-1||a.getUTCDate()!==d||h>23||min>59||s>59) throw Error("Invalid date/time");
+    const params=new Map();
+    for(const piece of (p.params?p.params.split(";"):[])){
+      const pair=/^(TZID|VALUE)=(?:"([^"]+)"|([^"]+))$/i.exec(piece), key=pair?.[1].toUpperCase();
+      if(!key||params.has(key))throw Error("Unsupported or repeated calendar time parameter");
+      params.set(key,pair[2]??pair[3]);
+    }
+    if(params.has("VALUE")&&params.get("VALUE").toUpperCase()!=="DATE-TIME")throw Error("Expected DATE-TIME");
+    const tz=params.get("TZID");
+    if(m[7]&&!tz)return a.toISOString();
+    if(!tz||!/^([A-Za-z_]+(?:\/[A-Za-z_+-]+)+)$/.test(tz)||m[7])throw Error("Unsupported calendar time zone");
+    const formatter=new Intl.DateTimeFormat("en-US",{timeZone:tz,year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric",hourCycle:"h23"});
+    const wall=(ms)=>{
+      const parts=Object.fromEntries(formatter.formatToParts(ms).map(v=>[v.type,Number(v.value)]));
+      return Date.UTC(parts.year,parts.month-1,parts.day,parts.hour,parts.minute,parts.second);
+    };
+    const offsets=new Set([-36,0,36].map(k=>{const probe=utc+k*3600000;return wall(probe)-probe;}));
+    const candidates=[...offsets].map(o=>utc-o).filter(ms=>wall(ms)===utc);
+    if(candidates.length!==1)throw Error("Ambiguous or nonexistent local time");
+    return new Date(candidates[0]).toISOString();
+  };
+  let props=null, stack=[], bad="";
+  const append=(p)=>{
+    try {
+      if(bad)throw Error(bad);
+      if(p.RRULE||p.RDATE||p.EXDATE||p["RECURRENCE-ID"]||p.DURATION||p.STATUS?.v.toUpperCase()==="CANCELLED") throw Error("Unsupported recurrence, duration, or cancellation");
+      const uid=p.UID?.v.trim(), title=val(p.SUMMARY)?.trim(), loc=val(p.LOCATION)??"";
+      if(!uid||!title)throw Error("Missing UID or title");
+      const start=date(p.DTSTART), end=p.DTEND?date(p.DTEND):null;
+      if(end&&end<=start)throw Error("End must follow start");
+      const event={team,uid,title,loc,start,end}, known=seen.get(uid), prior=pending.get(uid);
+      const equal=(a,b)=>["start","end","title","loc"].every(k=>(a[k]??"")===(b[k]??""));
+      if(known){out.push({status:equal(known,event)?"duplicate":"changed",event,original:known});return}
+      if(prior){
+        if(equal(prior.event,event)){out.push({status:"duplicate",event});return}
+        prior.status="conflict"; out.push({status:"conflict",event});return;
+      }
+      const row={status:"new",event}; pending.set(uid,row); out.push(row);
+    } catch(e){out.push({status:"unsupported",title:val(p.SUMMARY),reason:String(e.message)});}
+  };
+  for(const line of lines){
+    if(!line)continue;
+    const i=line.indexOf(":"); if(i<0){if(props&&stack.length===2) bad="Malformed event property";continue;}
+    const [raw,...rest]=line.slice(0,i).split(";"), key=raw.toUpperCase(), v=line.slice(i+1);
+    if(key==="BEGIN"){stack.push(v.toUpperCase());if(stack.length===2&&stack[0]==="VCALENDAR"&&stack[1]==="VEVENT"){props=Object.create(null);bad="";}continue}
+    if(key==="END"){if(stack.pop()!==v.toUpperCase())throw Error("Mismatched calendar block");if(props&&stack.length===1){append(props);props=null;}continue;}
+    if(props&&stack.length===2){
+      if(Object.hasOwn(props,key)&&/^(UID|SUMMARY|LOCATION|DTSTART|DTEND|STATUS)$/.test(key))bad="Ambiguous repeated property";
+      props[key]={v,params:rest.join(";")};
+    }
+  }
+  if(stack.length)throw Error("Unclosed calendar block");
+  return out;
+}
+function calendarGuard(source){
+ if(typeof source!=="string"||source.length>1000000||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(source))throw Error("Invalid calendar text");
+ const lines=source.replace(/^\uFEFF/,"").replace(/\r\n/g,"\n").replace(/\r/g,"\n").replace(/\n[ \t]/g,"").split("\n");
+ const stack=[],events=[],zones=new Map(),method=[],versions=[];let root=0,closed=false,event=null,zone=null;
+ for(const line of lines){
+  if(!line.trim())continue;
+  const i=line.indexOf(":");if(i<0)throw Error("Malformed calendar property");
+  const raw=line.slice(0,i),key=raw.split(";")[0].toUpperCase(),value=line.slice(i+1);
+  if(key==="BEGIN"||key==="END"){
+   if(raw.toUpperCase()!==key)throw Error("Malformed calendar block");
+   const kind=value.toUpperCase();
+   if(key==="BEGIN"){
+    if(!stack.length){if(closed||kind!=="VCALENDAR")throw Error("Expected one calendar");root++;}
+    else if(stack.length===1){if(!["VEVENT","VTIMEZONE"].includes(kind))throw Error("Unsupported calendar component");}
+    else if(stack.length===2){if(stack[1]==="VEVENT"&&kind!=="VALARM"||stack[1]==="VTIMEZONE"&&!["STANDARD","DAYLIGHT"].includes(kind))throw Error("Unsupported nested calendar component");}
+    else throw Error("Unsupported nested calendar block");
+    stack.push(kind);
+    if(stack.length===2&&kind==="VEVENT"){event={uid:null,uidCount:0,uidValues:[],zones:[],status:null,statusCount:0,reason:null};}
+    if(stack.length===2&&kind==="VTIMEZONE")zone={ids:[],offsets:new Set()};
+   }else{
+    if(stack.at(-1)!==kind)throw Error("Mismatched calendar block");
+    if(stack.length===2&&kind==="VEVENT"){events.push(event);event=null;}
+    if(stack.length===2&&kind==="VTIMEZONE"){
+      if(zone.ids.length!==1||!zone.ids[0]||zones.has(zone.ids[0].toLowerCase()))throw Error("Ambiguous embedded time zone");
+      zones.set(zone.ids[0].toLowerCase(),zone.offsets);zone=null;
+    }
+    stack.pop();if(!stack.length)closed=true;
+   }
+   continue;
+  }
+  if(!stack.length)throw Error("Content outside calendar");
+  if(stack.length===1&&key==="METHOD")method.push(value.trim().toUpperCase());
+  if(stack.length===1&&key==="VERSION")versions.push(value.trim());
+  if(zone&&stack.length===3&&key==="TZOFFSETTO")zone.offsets.add(value.trim());
+  if(zone&&stack.length===2&&key==="TZID")zone.ids.push(value.trim());
+  if(event&&stack.length===2){
+   if(key==="UID"){event.uidCount++;event.uid=value.trim();event.uidValues.push(event.uid);if(raw.toUpperCase()!=="UID")event.reason="Unsupported UID parameters";}
+   if(key==="STATUS"){event.statusCount++;event.status=value.trim().toUpperCase();}
+   if(["DTSTART","DTEND"].includes(key)){
+    for(const param of raw.split(";").slice(1)){
+      const m=/^TZID=(?:"([^"]+)"|(.+))$/i.exec(param);if(m)event.zones.push((m[1]??m[2]).toLowerCase());
+    }
+   }
+   if(/\.(UID|DTSTART|DTEND|STATUS|RRULE|RDATE|EXDATE|RECURRENCE-ID)$/i.test(key))event.reason="Unsupported grouped event property";
+  }
+ }
+ if(root!==1||!closed||stack.length)throw Error("Expected one complete calendar");
+ if(versions.length!==1||versions[0]!=="2.0")throw Error("Expected iCalendar version 2.0");
+ if(method.length>1||method.some(x=>x!=="PUBLISH"))throw Error("Unsupported calendar method; no events imported");
+ for(const e of events){
+  if(e.uidCount!==1)e.reason="Missing or ambiguous event UID";
+  if(e.statusCount>1||e.status!==null&&e.status!=="CONFIRMED")e.reason="Unconfirmed or cancelled event — review outside import";
+ }
+ return {events,zones};
+}
+// Outlook writes Windows zone names. These are the US ones.
+const WINDOWS_ZONES = { "eastern standard time": "America/New_York", "central standard time": "America/Chicago", "mountain standard time": "America/Denver", "us mountain standard time": "America/Phoenix", "pacific standard time": "America/Los_Angeles", "alaskan standard time": "America/Anchorage", "hawaiian standard time": "Pacific/Honolulu" };
+const zoneName = (z) => WINDOWS_ZONES[z.toLowerCase()] || z;
+const CALENDAR_REASONS = {
+  "Unsupported recurrence, duration, or cancellation": "Repeating, cancelled or open-ended events aren't supported yet",
+  "Unsupported or missing date/time": "All-day event, or no start time",
+  "Unconfirmed or cancelled event — review outside import": "Cancelled or not confirmed",
+  "Ambiguous or nonexistent local time": "Falls on a clock change",
+  "Unsupported calendar time zone": "Unknown time zone",
+};
+// Minutes from UTC in a real zone at one moment.
+function zoneOffset(zone, iso) {
+  const ms = Date.parse(iso);
+  const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }).formatToParts(ms).map((x) => [x.type, Number(x.value)]));
+  return Math.round((Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - ms) / 60000);
+}
+// status: "ready" | "similar" (looks like one already there) | "duplicate" | "past" | "held"
+function calendarRows(source, events) {
+  const { events: meta, zones } = calendarGuard(source);
+  const flat = source.replace(/\r\n?/g, "\n").replace(/\n[ \t]/g, "");
+  const named = flat.replace(/^((?:DTSTART|DTEND)[^:\n]*;TZID=)("?)([^":;\n]+)\2/gim, (_, head, q, z) => head + zoneName(z));
+  const rows = himImportPreview(named, "team", []);
+  if (rows.length !== meta.length) throw new Error("This calendar couldn't be read safely. Nothing was added.");
+  const plain = (v) => String(v || "").trim().replace(/\s+/g, " ").toLowerCase();
+  const known = events.map((e) => ({ title: plain(e.title), at: Date.parse(e.start_time), place: plain(e.location) }));
+  const badIds = new Set();
+  meta.forEach((m, i) => { if (m.reason || rows[i].status === "conflict") m.uidValues.forEach((u) => u && badIds.add(u)); });
+  return rows.map((r, i) => {
+    const e = r.event, m = meta[i];
+    const held = (why) => ({ status: "held", title: (e && e.title) || r.title || "Untitled event", why: CALENDAR_REASONS[why] || why });
+    if (m.reason) return held(m.reason);
+    if (r.status === "unsupported") return held(r.reason);
+    if (m.uidValues.some((u) => badIds.has(u))) return held("Listed twice with different details");
+    if (r.status === "duplicate") return { status: "duplicate", title: e.title, start: e.start, place: e.loc, why: "Listed twice in this file" };
+    if (e.title.length > 200 || e.loc.length > 300) return held("Title or location is too long");
+    // The file's own zone rules must agree with the real zone at this event's time.
+    for (const z of m.zones) {
+      const offsets = zones.get(z);
+      if (!offsets) continue;
+      const min = zoneOffset(zoneName(z), e.start), abs = Math.abs(min);
+      const text = `${min < 0 ? "-" : "+"}${String(Math.floor(abs / 60)).padStart(2, "0")}${String(abs % 60).padStart(2, "0")}`;
+      if (!offsets.has(text)) return held("The file's time zone doesn't match the real one");
+    }
+    const row = { title: e.title, start: e.start, place: e.loc.trim() };
+    const at = Date.parse(e.start), t = plain(e.title), day = new Date(at).toDateString();
+    if (at < Date.now() - 3 * 60 * 60 * 1000) return { ...row, status: "past", why: "Already over" };
+    const same = known.filter((k) => k.title === t);
+    let status = "ready", why = "";
+    if (same.some((k) => k.at === at && k.place === plain(e.loc))) { status = "duplicate"; why = "Already on the schedule"; }
+    else if (same.some((k) => new Date(k.at).toDateString() === day)) { status = "similar"; why = "Looks like one already on the schedule that day"; }
+    known.push({ title: t, at, place: plain(e.loc) });
+    return { ...row, status, why };
+  });
+}
+function CalendarUpload({ events, disabled, onAdd }) {
+  const [file, setFile] = useState(null); // { name, rows }
+  const [picked, setPicked] = useState(new Set());
+  const [type, setType] = useState("other");
+  const [note, setNote] = useState("");
+  const [working, setWorking] = useState(false);
+  const turn = useRef(0);
+  const choose = async (f) => {
+    const mine = ++turn.current;
+    setFile(null); setNote("");
+    if (!f) return;
+    try {
+      if (f.size > 1000000) throw { plain: "That file is too big. Use an .ics file up to 1 MB." };
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(await f.arrayBuffer());
+      const rows = calendarRows(text, events);
+      if (mine !== turn.current) return;
+      if (rows.length === 0) throw { plain: "No events were found in that file." };
+      if (rows.length > 200) throw { plain: "That file has more than 200 events. Export a shorter date range." };
+      setFile({ name: f.name, rows });
+      setPicked(new Set(rows.flatMap((r, i) => (r.status === "ready" ? [i] : []))));
+    } catch (e) { if (mine === turn.current) setNote(e.plain || "That file couldn't be read as a calendar. Nothing was added."); }
+  };
+  const add = async () => {
+    setWorking(true); setNote("");
+    const chosen = file.rows.filter((r, i) => picked.has(i));
+    const problem = await onAdd(chosen.map((r) => ({ title: r.title.trim(), event_type: type, start_time: r.start, location: r.place || null })));
+    setWorking(false);
+    if (problem) { setNote(problem); return; }
+    setFile(null);
+    setNote(`Added ${chosen.length} event${chosen.length === 1 ? "" : "s"}.`);
+  };
+  const toggle = (i) => setPicked((prev) => { const next = new Set(prev); if (next.has(i)) next.delete(i); else next.add(i); return next; });
+  return (
+    React.createElement('div', { className: "new-group-form", style: { marginTop: 12 },}
+      , React.createElement('label', { className: "field-label", htmlFor: "team-calendar-upload" }, "Upload a calendar file (.ics)")
+      , React.createElement('input', { id: "team-calendar-upload", type: "file", accept: ".ics,text/calendar", className: "text-input", style: { width: "100%", minHeight: 44, boxSizing: "border-box" }, disabled: disabled || working, onChange: (e) => { const f = e.target.files && e.target.files[0]; e.target.value = ""; choose(f); },} )
+      , note && React.createElement('div', { className: note.startsWith("Added") ? "lock-note" : "error-text", role: "status", style: { marginTop: 8 },}, note)
+      , file && (
+        React.createElement('div', { style: { marginTop: 10 },}
+          , React.createElement('div', { className: "lock-note", style: { marginBottom: 8, overflowWrap: "anywhere" },}, `${file.name}. Nothing is added until you confirm. Times are shown in your time zone, so check them first.`)
+          , file.rows.map((r, i) => {
+            const can = r.status === "ready" || r.status === "similar";
+            return React.createElement('label', { key: i, className: "event-row", style: { display: "flex", gap: 10, alignItems: "flex-start", minHeight: 44, overflowWrap: "anywhere", opacity: can ? 1 : 0.6 },}
+              , React.createElement('input', { type: "checkbox", checked: picked.has(i), disabled: !can || working, onChange: () => toggle(i), style: { width: 20, height: 20, flexShrink: 0 },} )
+              , React.createElement('span', { style: { minWidth: 0 },}
+                , React.createElement('span', { className: "event-title", style: { display: "block" },}, r.title)
+                , r.start && React.createElement('span', { className: "event-meta", style: { display: "block" },}, new Date(r.start).toLocaleString([], { weekday: "short", month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }), r.place ? ` · ${r.place}` : "")
+                , r.why && React.createElement('span', { className: "lock-note", style: { display: "block" },}, r.status === "held" ? `Can't add: ${r.why}` : r.why)
+              )
+            );
+          })
+          , React.createElement('div', { className: "field", style: { marginTop: 10 },}
+            , React.createElement('label', { className: "field-label", htmlFor: "team-calendar-type" }, "Add these as")
+            , React.createElement('select', { id: "team-calendar-type", className: "select-input", value: type, disabled: working, onChange: (e) => setType(e.target.value),}
+              , React.createElement('option', { value: "practice" }, "Practice"), React.createElement('option', { value: "game" }, "Game"), React.createElement('option', { value: "other" }, "Other"))
+          )
+          , React.createElement('div', { style: { display: "flex", gap: 8 },}
+            , React.createElement('button', { className: "small-btn add", style: { minHeight: 44 }, disabled: disabled || working || picked.size === 0, onClick: add,}, working ? "Adding…" : `Add ${picked.size} Event${picked.size === 1 ? "" : "s"}`)
+            , React.createElement('button', { className: "small-btn", style: { minHeight: 44 }, disabled: working, onClick: () => { turn.current++; setFile(null); setNote(""); },}, "Cancel")
+          )
+        )
+      )
+    )
+  );
+}
+
 function GroupsHub({ session, onSignOut, initialView }) {
   const [groupsView, setGroupsView] = useState(initialView === "parentview" ? "parentview" : "profile"); // "profile" | "chats" | "parentview"
   const [showParentView, setShowParentView] = useState(false);
@@ -2829,6 +3072,17 @@ function GroupsHub({ session, onSignOut, initialView }) {
               )
               , React.createElement('button', { className: "generate-btn", disabled: busy, onClick: importBulkEvents,}, busy ? "Importing…" : "Import Events")
             )
+          )
+          , showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
+            React.createElement(CalendarUpload, { key: scheduleScope, events: upcomingEvents, disabled: busy || scheduleHere !== "ok",
+              onAdd: async (rows) => {
+                setBusy(true);
+                const saved = await saveEvents(rows.map((r) => ({ team_id: activeTeamId, title: r.title, event_type: r.event_type, start_time: r.start_time, location: r.location, created_by: userId })));
+                setBusy(false);
+                if (saved.result !== "saved") return eventProblem(saved);
+                await latestLoadEvents.current();
+                return "";
+              },} )
           )
 
           , showNewEvent && (
