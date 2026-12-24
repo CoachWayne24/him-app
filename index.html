@@ -6158,13 +6158,23 @@ function App() {
   const [coachToolStats, setCoachToolStats] = useState({ loaded: false, savedPlays: 0, gamesLogged: 0, wins: 0, losses: 0, notes: 0, brackets: 0 });
   const [coachDashboard, setCoachDashboard] = useState({ loaded: false, todayEvents: [], todayEventsTotal: 0, upcomingEvents: [], recentActivity: [], recentMessages: [], streakHighlights: [], attentionPlayers: [], huddleSchedule: null, huddleUnread: null });
   const [joinRequestsLoading, setJoinRequestsLoading] = useState(false);
+  const joinRequestsTurn = useRef(0); // only the newest read may show its result
+  const [joinRequestsFor, setJoinRequestsFor] = useState(null); // the team the list on screen belongs to
+  const [joinRequestsFailed, setJoinRequestsFailed] = useState(false);
+  const [joinRequestAction, setJoinRequestAction] = useState({}); // requestId -> { working, note }
   const loadJoinRequests = async (teamId) => {
     if (!teamId) return;
+    const turn = ++joinRequestsTurn.current;
     setJoinRequestsLoading(true);
+    let rows = null;
     try {
-      const { data } = await sb.from("team_join_requests").select("*").eq("team_id", teamId).eq("status", "pending").order("requested_at", { ascending: false });
-      setPendingJoinRequests(data || []);
-    } catch (e42) { setPendingJoinRequests([]); }
+      const { data, error } = await sb.from("team_join_requests").select("*").eq("team_id", teamId).eq("status", "pending").order("requested_at", { ascending: false });
+      if (!error && Array.isArray(data)) rows = data;
+    } catch (e42) {}
+    if (turn !== joinRequestsTurn.current) return;
+    setPendingJoinRequests(rows || []);
+    setJoinRequestsFor(teamId);
+    setJoinRequestsFailed(!rows);
     setJoinRequestsLoading(false);
   };
   useEffect(() => {
@@ -6186,19 +6196,25 @@ function App() {
     if (!joinRequestsScrollTrigger) return;
     _optionalChain([joinRequestsRef, 'access', _r6 => _r6.current, 'optionalAccess', _r7 => _r7.scrollIntoView, 'call', _r8 => _r8({ behavior: "smooth" })]);
   }, [joinRequestsScrollTrigger]);
-  const approveJoinRequest = async (requestId) => {
+  // The request leaves the list only once the server says it isn't pending any more.
+  const answerJoinRequest = async (request, approve) => {
+    const note = (v) => setJoinRequestAction((prev) => ({ ...prev, [request.id]: v }));
+    note({ working: true });
+    let failure = null;
+    try { failure = (await sb.rpc(approve ? "approve_join_request" : "deny_join_request", { _request_id: request.id })).error; } catch (e) { failure = e; }
+    let status;
     try {
-      await sb.rpc("approve_join_request", { _request_id: requestId });
-      setPendingJoinRequests((prev) => prev.filter((r) => r.id !== requestId));
-    } catch (e) {
-      alert(e.message || "Couldn't approve that request.");
+      const { data, error } = await sb.from("team_join_requests").select("status").eq("id", request.id);
+      if (!error && Array.isArray(data)) status = data.length ? data[0].status : failure ? undefined : approve ? "approved" : "denied"; // accepted, and no longer visible
+    } catch (e) {}
+    const done = !!status && status !== "pending";
+    if (!done) {
+      note({ note: status === "pending" ? (failure && failure.message) || `That request wasn't ${approve ? "approved" : "denied"}. Please try again.` : "We couldn't confirm whether that saved. Check your connection and refresh." });
+      return;
     }
-  };
-  const denyJoinRequest = async (requestId) => {
-    try {
-      await sb.rpc("deny_join_request", { _request_id: requestId });
-      setPendingJoinRequests((prev) => prev.filter((r) => r.id !== requestId));
-    } catch (e43) {}
+    note({});
+    setPendingJoinRequests((prev) => prev.filter((r) => r.id !== request.id));
+    if (status !== (approve ? "approved" : "denied")) alert(`This request was already answered: ${status}.`);
   };
 
   useEffect(() => {
@@ -9544,11 +9560,15 @@ function App() {
                 if (coachTeams.length === 0) {
                   return React.createElement('div', { className: "lock-note",}, "Create or join a team as Coach under Groups first."         );
                 }
+                const activeId = coachTeams.some((t) => t.id === activeCoachTeamId) ? activeCoachTeamId : coachTeams[0].id;
                 return (
                   React.createElement('div', null
                     , React.createElement('div', { className: "lock-note", style: { marginBottom: 12 },}, "Players can request to join this team on their own — approve only the ones you recognize."                )
-                    , joinRequestsLoading ? (
+                    , joinRequestsLoading || joinRequestsFor !== activeId ? (
                       React.createElement('div', { className: "loading-row",}, "Loading…")
+                    ) : joinRequestsFailed ? (
+                      React.createElement('div', { className: "lock-note", role: "status",}, "Couldn't load join requests."
+                        , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: () => loadJoinRequests(activeId),}, "Try Again"))
                     ) : pendingJoinRequests.length === 0 ? (
                       React.createElement('div', { className: "empty-state",}, "No pending requests right now."    )
                     ) : (
@@ -9557,9 +9577,10 @@ function App() {
                           , React.createElement('div', { className: "profile-name",}, r.player_name)
                           , React.createElement('div', { className: "lib-meta",}, r.parent_email || "No parent email given", " · requested "   , new Date(r.requested_at).toLocaleDateString())
                           , React.createElement('div', { style: { display: "flex", gap: 8, marginTop: 10 },}
-                            , React.createElement('button', { className: "small-btn add" , onClick: () => approveJoinRequest(r.id),}, "Approve")
-                            , React.createElement('button', { className: "small-btn danger" , onClick: () => denyJoinRequest(r.id),}, "Deny")
+                            , React.createElement('button', { className: "small-btn add" , disabled: !!(joinRequestAction[r.id] || {}).working, onClick: () => answerJoinRequest(r, true),}, (joinRequestAction[r.id] || {}).working ? "Saving…" : "Approve")
+                            , React.createElement('button', { className: "small-btn danger" , disabled: !!(joinRequestAction[r.id] || {}).working, onClick: () => answerJoinRequest(r, false),}, "Deny")
                           )
+                          , (joinRequestAction[r.id] || {}).note && React.createElement('div', { className: "error-text", role: "alert",}, joinRequestAction[r.id].note)
                         )
                       ))
                     )
