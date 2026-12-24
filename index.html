@@ -2004,6 +2004,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
   const [events, setEvents] = useState([]);
   const [scheduleRead, setScheduleRead] = useState({ scope: null, status: "loading" }); // "loading" | "ok" | "partial" | "error" | "denied"
+  const scheduleShown = useRef(0); // the visit the events on screen belong to
   const scheduleTurn = useRef(0); // only the newest read may show its result
   const [rsvpSave, setRsvpSave] = useState({}); // account + event -> { saving, note }
   const [deletingEventId, setDeletingEventId] = useState(null); // asking before a delete
@@ -2061,11 +2062,20 @@ function GroupsHub({ session, onSignOut, initialView }) {
   /* -------- team events + RSVPs (availability / headcount) -------- */
   // Everything on screen belongs to one account, team and role. If any of them changes, start over.
   const scheduleScope = activeTeam ? JSON.stringify([userId, activeTeamId, activeTeam.role]) : null;
+  const scheduleVisit = useRef({ scope: null, n: 0 }); // a new number every time any of them changes, even A to B to A
+  if (scheduleVisit.current.scope !== scheduleScope) scheduleVisit.current = { scope: scheduleScope, n: scheduleVisit.current.n + 1 };
+  const visit = scheduleVisit.current.n;
   const loadEvents = useCallback(async () => {
+    if (visit !== scheduleVisit.current.n) return; // an old copy of this function, from an earlier visit
     const turn = ++scheduleTurn.current;
     const teamId = activeTeamId, scope = scheduleScope;
-    if (!scope) { setEvents([]); setRsvpMap({}); setScheduleRead({ scope: null, status: "loading" }); return; }
-    setScheduleRead((prev) => (prev.scope === scope ? prev : { scope, status: "loading" }));
+    if (scheduleShown.current !== visit) {
+      // First read of this visit. Nothing from the last account, team or role stays, however the read goes.
+      scheduleShown.current = visit;
+      setEvents([]); setRsvpMap({}); setRsvpSave({}); setDeletingEventId(null); setDeleteNote("");
+      setScheduleRead({ scope, visit, status: "loading" });
+    }
+    if (!scope) { setEvents([]); setRsvpMap({}); setScheduleRead({ scope: null, visit, status: "loading" }); return; }
     const refused = (r) => r.status === 401 || r.status === 403 || (!!r.error && ["42501", "PGRST301", "PGRST302"].includes(r.error.code));
     // The server can cut a long list short without an error, so compare with its own count.
     const complete = (r) => !r.error && Array.isArray(r.data) && r.count === r.data.length;
@@ -2098,8 +2108,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
     if (turn !== scheduleTurn.current) return;
     if (status === "denied") { setEvents([]); setRsvpMap({}); }
     else if (evRows) { setEvents(evRows); setRsvpMap(map); }
-    setScheduleRead({ scope, status });
-  }, [scheduleScope]);
+    setScheduleRead({ scope, visit, status });
+  }, [scheduleScope, visit]);
   // Saves finish later, maybe after a switch. They always refresh whatever is on screen by then.
   const latestLoadEvents = useRef(loadEvents);
   latestLoadEvents.current = loadEvents;
@@ -2240,7 +2250,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const setRsvp = async (eventId, response) => {
     if (rsvpBusy.current.has(eventId) || scheduleHere !== "ok") return;
     rsvpBusy.current.add(eventId);
-    const note = (v) => setRsvpSave((prev) => ({ ...prev, [`${userId}:${eventId}`]: v }));
+    const note = (v) => visit === scheduleVisit.current.n && setRsvpSave((prev) => ({ ...prev, [`${userId}:${eventId}`]: v }));
     note({ saving: true });
     try { await sb.from("event_rsvps").upsert({ event_id: eventId, user_id: userId, response, responded_at: new Date().toISOString() }, { onConflict: "event_id,user_id" }); } catch (e) {}
     let stored;
@@ -2253,7 +2263,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
     await latestLoadEvents.current();
   };
 
-  const scheduleHere = scheduleScope && scheduleRead.scope === scheduleScope ? scheduleRead.status : "loading";
+  const scheduleHere = scheduleScope && scheduleRead.scope === scheduleScope && scheduleRead.visit === visit ? scheduleRead.status : "loading";
   const upcomingEvents = (scheduleHere === "loading" || scheduleHere === "denied" ? [] : events).filter((e) => e.team_id === activeTeamId && new Date(e.start_time) >= new Date(Date.now() - 3 * 60 * 60 * 1000));
 
   const [urgentBanner, setUrgentBanner] = useState(null);
@@ -6442,15 +6452,19 @@ function App() {
   const joinRequestsTurn = useRef(0); // only the newest read may show its result
   const [joinRequestsFor, setJoinRequestsFor] = useState(null); // the account and team the list on screen belongs to
   const joinScope = (teamId) => (gSession ? `${gSession.user.id}:${teamId}` : null);
-  const [joinRequestsFailed, setJoinRequestsFailed] = useState(false);
+  const [joinRequestsFailed, setJoinRequestsFailed] = useState(""); // what went wrong, if anything
   const [joinRequestAction, setJoinRequestAction] = useState({}); // requestId -> { working, note }
-  // The full pending list for one team, or null if it can't be trusted.
+  // The full pending list for one team, null if it can't be trusted, or "not-coach".
   const readPendingRequests = async (teamId) => {
     try {
       const { data, error, count } = await sb.from("team_join_requests").select("*", { count: "exact" }).eq("team_id", teamId).eq("status", "pending").order("requested_at", { ascending: false });
       if (error || !Array.isArray(data) || count !== data.length) return null;
       if (new Set(data.map((r) => r.id)).size !== data.length) return null;
-      return data.every((r) => r.id && r.team_id === teamId && r.status === "pending") ? data : null;
+      if (!data.every((r) => r.id && r.team_id === teamId && r.status === "pending")) return null;
+      // An empty list can also mean this account isn't a coach here any more, so check that too.
+      const me = await sb.from("team_members").select("team_id, user_id, role").eq("team_id", teamId).eq("user_id", gSession.user.id);
+      if (me.error || !Array.isArray(me.data)) return null;
+      return me.data.length === 1 && me.data[0].team_id === teamId && me.data[0].user_id === gSession.user.id && me.data[0].role === "coach" ? data : "not-coach";
     } catch (e42) { return null; }
   };
   const loadJoinRequests = async (teamId) => {
@@ -6459,9 +6473,9 @@ function App() {
     setJoinRequestsLoading(true);
     const rows = await readPendingRequests(teamId);
     if (turn !== joinRequestsTurn.current) return;
-    setPendingJoinRequests(rows || []);
+    setPendingJoinRequests(Array.isArray(rows) ? rows : []);
     setJoinRequestsFor(joinScope(teamId));
-    setJoinRequestsFailed(!rows);
+    setJoinRequestsFailed(rows === "not-coach" ? "Your coach access to this team couldn't be confirmed." : rows ? "" : "Couldn't load join requests.");
     setJoinRequestsLoading(false);
   };
   useEffect(() => {
@@ -6499,17 +6513,14 @@ function App() {
       if (!error && Array.isArray(data) && data.length === 1 && data[0].id === request.id && data[0].team_id === request.team_id) status = data[0].status;
     } catch (e) {}
     const answered = status === "approved" || status === "denied";
-    // If it can't be read any more, the full pending list decides, and we don't claim how it was answered.
-    const pending = answered ? null : await readPendingRequests(request.team_id);
-    const gone = !!pending && !pending.some((r) => r.id === request.id);
-    if (!answered && !gone) {
-      note({ note: pending || status === "pending" ? (failure && failure.message) || `That request wasn't ${approve ? "approved" : "denied"}. Please try again.` : "We couldn't confirm whether that saved. Check your connection and refresh." });
+    // Not seeing the request isn't proof of anything. It stays listed until a fresh list says otherwise.
+    if (!answered) {
+      note({ note: status === "pending" ? (failure && failure.message) || `That request wasn't ${approve ? "approved" : "denied"}. Please try again.` : "We couldn't confirm whether that saved. Refresh the list before trying again." });
       return;
     }
     note({});
     setPendingJoinRequests((prev) => prev.filter((r) => r.id !== request.id));
-    if (!answered) alert("This request is no longer pending. We couldn't confirm how it was answered.");
-    else if (status !== (approve ? "approved" : "denied")) alert(`This request was already answered: ${status}.`);
+    if (status !== (approve ? "approved" : "denied")) alert(`This request was already answered: ${status}.`);
   };
 
   useEffect(() => {
@@ -9862,7 +9873,7 @@ function App() {
                     , joinRequestsLoading || joinRequestsFor !== joinScope(activeId) ? (
                       React.createElement('div', { className: "loading-row",}, "Loading…")
                     ) : joinRequestsFailed ? (
-                      React.createElement('div', { className: "lock-note", role: "status",}, "Couldn't load join requests."
+                      React.createElement('div', { className: "lock-note", role: "status",}, joinRequestsFailed
                         , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: () => loadJoinRequests(activeId),}, "Try Again"))
                     ) : pendingJoinRequests.length === 0 ? (
                       React.createElement('div', { className: "empty-state",}, "No pending requests right now."    )
