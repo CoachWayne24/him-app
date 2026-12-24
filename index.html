@@ -1760,12 +1760,12 @@ function GroupsHub({ session, onSignOut, initialView }) {
   }, [userId]);
 
   const [events, setEvents] = useState([]);
-  const [scheduleRead, setScheduleRead] = useState({ teamId: null, status: "loading" }); // "loading" | "ok" | "partial" | "error"
+  const [scheduleRead, setScheduleRead] = useState({ scope: null, status: "loading" }); // "loading" | "ok" | "partial" | "error" | "denied"
   const scheduleTurn = useRef(0); // only the newest read may show its result
-  const [rsvpSave, setRsvpSave] = useState({}); // eventId -> { saving, note }
+  const [rsvpSave, setRsvpSave] = useState({}); // account + event -> { saving, note }
   const [deletingEventId, setDeletingEventId] = useState(null); // asking before a delete
   const [deleteNote, setDeleteNote] = useState("");
-  const newEventIds = useRef(new Map()); // same event details -> same id, so trying again can't add it twice
+  const newEventIds = useRef(null); // same event details -> same id, so trying again can't add it twice
   const [rsvpMap, setRsvpMap] = useState({}); // eventId -> { yes, no, mine }
   const [showNewEvent, setShowNewEvent] = useState(false);
   const [showBulkEvents, setShowBulkEvents] = useState(false);
@@ -1816,26 +1816,31 @@ function GroupsHub({ session, onSignOut, initialView }) {
   useEffect(() => { loadRoster(); }, [loadRoster]);
 
   /* -------- team events + RSVPs (availability / headcount) -------- */
+  // Everything on screen belongs to one account, team and role. If any of them changes, start over.
+  const scheduleScope = activeTeam ? JSON.stringify([userId, activeTeamId, activeTeam.role]) : null;
   const loadEvents = useCallback(async () => {
     const turn = ++scheduleTurn.current;
-    const teamId = activeTeamId;
-    if (!teamId) { setEvents([]); setRsvpMap({}); setScheduleRead({ teamId: null, status: "ok" }); return; }
-    // A different team's events are never left on screen. The same team's stay while refreshing.
-    setScheduleRead((prev) => (prev.teamId === teamId ? prev : { teamId, status: "loading" }));
+    const teamId = activeTeamId, scope = scheduleScope;
+    if (!scope) { setEvents([]); setRsvpMap({}); setScheduleRead({ scope: null, status: "loading" }); return; }
+    setScheduleRead((prev) => (prev.scope === scope ? prev : { scope, status: "loading" }));
+    const refused = (r) => r.status === 401 || r.status === 403 || (!!r.error && ["42501", "PGRST301", "PGRST302"].includes(r.error.code));
+    // The server can cut a long list short without an error, so compare with its own count.
+    const complete = (r) => !r.error && Array.isArray(r.data) && r.count === r.data.length;
     let status = "error", evRows = null, map = {};
     try {
-      // Only events still shown (from 3 hours ago). Asking for a whole season's answers can hit the
-      // server's row limit and quietly give wrong counts.
+      // Only events still shown (from 3 hours ago), so old seasons don't fill the server's row limit.
       const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
-      const ev = await sb.from("team_events").select("*").eq("team_id", teamId).gte("start_time", since).order("start_time");
+      const ev = await sb.from("team_events").select("*", { count: "exact" }).eq("team_id", teamId).gte("start_time", since).order("start_time");
       if (turn !== scheduleTurn.current) return;
-      if (!ev.error && Array.isArray(ev.data)) {
+      if (refused(ev)) status = "denied";
+      else if (complete(ev) && ev.data.every((e) => e.team_id === teamId)) {
         evRows = ev.data;
         status = "ok";
         const ids = evRows.map((e) => e.id);
-        const rs = ids.length ? await sb.from("event_rsvps").select("event_id, user_id, response").in("event_id", ids) : { data: [] };
+        const rs = ids.length ? await sb.from("event_rsvps").select("event_id, user_id, response", { count: "exact" }).in("event_id", ids) : { data: [], count: 0 };
         if (turn !== scheduleTurn.current) return;
-        if (rs.error || !Array.isArray(rs.data)) status = "partial";
+        if (refused(rs)) status = "denied";
+        else if (!complete(rs)) status = "partial";
         else {
           evRows.forEach((e) => { map[e.id] = { yes: 0, no: 0, mine: null }; });
           rs.data.forEach((r) => {
@@ -1848,9 +1853,13 @@ function GroupsHub({ session, onSignOut, initialView }) {
       }
     } catch (e) { status = evRows ? "partial" : "error"; }
     if (turn !== scheduleTurn.current) return;
-    if (evRows) { setEvents(evRows); if (status === "ok") setRsvpMap(map); }
-    setScheduleRead({ teamId, status });
-  }, [activeTeamId, userId]);
+    if (status === "denied") { setEvents([]); setRsvpMap({}); }
+    else if (evRows) { setEvents(evRows); setRsvpMap(map); }
+    setScheduleRead({ scope, status });
+  }, [scheduleScope]);
+  // Saves finish later, maybe after a switch. They always refresh whatever is on screen by then.
+  const latestLoadEvents = useRef(loadEvents);
+  latestLoadEvents.current = loadEvents;
   // Also look again when the page comes back into view.
   useEffect(() => {
     const again = () => { if (document.visibilityState === "visible") loadEvents(); };
@@ -1875,10 +1884,24 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const saveEvents = async (rows) => {
     const seen = {};
     const keys = rows.map((r) => { const k = JSON.stringify(r); seen[k] = (seen[k] || 0) + 1; return `${k}#${seen[k]}`; });
+    // Kept on this device until the save is confirmed, so it still works after closing the app.
+    const store = `new-event-ids:${userId}`;
+    if (!newEventIds.current || newEventIds.current.store !== store) {
+      let saved = {};
+      try { const raw = await readRaw(store); saved = raw === null ? {} : JSON.parse(raw); } catch (e) { return { result: "failed", message: "This device's storage couldn't be read, so nothing was added. Reload and try again." }; }
+      newEventIds.current = { store, ids: new Map(Object.entries(saved)) };
+    }
+    const ids = newEventIds.current.ids;
+    const keep = async () => {
+      const text = JSON.stringify(Object.fromEntries(ids));
+      await window.storage.set(store, text);
+      if ((await readRaw(store)) !== text) throw new Error("not saved");
+    };
     const withIds = rows.map((r, i) => {
-      if (!newEventIds.current.has(keys[i])) newEventIds.current.set(keys[i], newRowId());
-      return { id: newEventIds.current.get(keys[i]), ...r };
+      if (!ids.has(keys[i])) ids.set(keys[i], newRowId());
+      return { id: ids.get(keys[i]), ...r };
     });
+    try { await keep(); } catch (e) { return { result: "failed", message: "This device's storage is full, so nothing was added. Free up space and try again." }; }
     let failure = null;
     try { failure = (await sb.from("team_events").insert(withIds)).error; } catch (e) { failure = e; }
     if (failure) {
@@ -1888,7 +1911,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
         if (check.data.length !== withIds.length) return { result: "failed", message: failure.message };
       } catch (e) { return { result: "unknown" }; }
     }
-    keys.forEach((k) => newEventIds.current.delete(k));
+    keys.forEach((k) => ids.delete(k));
+    try { await keep(); } catch (e) {}
     return { result: "saved" };
   };
   const eventProblem = (r) => (r.result === "unknown" ? "We couldn't confirm whether that saved. Check your connection, then tap the button again. It won't be added twice." : r.message || "That didn't save. Please try again.");
@@ -1904,7 +1928,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
       }]);
       if (saved.result !== "saved") { alert(eventProblem(saved)); return; }
       setNewEventTitle(""); setNewEventLocation(""); setNewEventDate(""); setNewEventTime(""); setShowNewEvent(false);
-      await loadEvents();
+      await latestLoadEvents.current();
     } catch (ex) {
       alert(ex.message || "Could not create event.");
     } finally { setBusy(false); }
@@ -1942,7 +1966,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
       if (saved.result !== "saved") { alert(eventProblem(saved)); return; }
       setBulkEventsText(unread.join("\n")); // keep only the lines that still need fixing
       if (errors.length === 0) setShowBulkEvents(false);
-      await loadEvents();
+      await latestLoadEvents.current();
     } catch (ex) {
       alert(ex.message || "Could not import events.");
     } finally { setBusy(false); }
@@ -1965,17 +1989,17 @@ function GroupsHub({ session, onSignOut, initialView }) {
     setBusy(false);
     if (gone) setDeletingEventId(null);
     else setDeleteNote(gone === false ? "That event wasn't deleted. Please try again." : "We couldn't confirm whether that event was deleted. Refresh to check.");
-    await loadEvents();
+    await latestLoadEvents.current();
   };
 
   // One save at a time for each event. The answer shown as saved is the one read back from the server.
   const rsvpBusy = useRef(new Set());
   const setRsvp = async (eventId, response) => {
-    if (rsvpBusy.current.has(eventId)) return;
+    if (rsvpBusy.current.has(eventId) || scheduleHere !== "ok") return;
     rsvpBusy.current.add(eventId);
-    const note = (v) => setRsvpSave((prev) => ({ ...prev, [eventId]: v }));
+    const note = (v) => setRsvpSave((prev) => ({ ...prev, [`${userId}:${eventId}`]: v }));
     note({ saving: true });
-    try { await sb.from("event_rsvps").upsert({ event_id: eventId, user_id: userId, response, responded_at: new Date().toISOString() }); } catch (e) {}
+    try { await sb.from("event_rsvps").upsert({ event_id: eventId, user_id: userId, response, responded_at: new Date().toISOString() }, { onConflict: "event_id,user_id" }); } catch (e) {}
     let stored;
     try {
       const check = await sb.from("event_rsvps").select("response").eq("event_id", eventId).eq("user_id", userId);
@@ -1983,11 +2007,11 @@ function GroupsHub({ session, onSignOut, initialView }) {
     } catch (e) {}
     rsvpBusy.current.delete(eventId);
     note(stored === response ? {} : { note: stored === undefined ? "We couldn't confirm your answer. Check your connection and tap it again." : "Your answer didn't save. Please tap it again." });
-    await loadEvents();
+    await latestLoadEvents.current();
   };
 
-  const scheduleHere = scheduleRead.teamId === activeTeamId ? scheduleRead.status : "loading";
-  const upcomingEvents = events.filter((e) => e.team_id === activeTeamId && new Date(e.start_time) >= new Date(Date.now() - 3 * 60 * 60 * 1000));
+  const scheduleHere = scheduleScope && scheduleRead.scope === scheduleScope ? scheduleRead.status : "loading";
+  const upcomingEvents = (scheduleHere === "loading" || scheduleHere === "denied" ? [] : events).filter((e) => e.team_id === activeTeamId && new Date(e.start_time) >= new Date(Date.now() - 3 * 60 * 60 * 1000));
 
   const [urgentBanner, setUrgentBanner] = useState(null);
   const loadUrgentBanner = useCallback(async () => {
@@ -2747,7 +2771,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
         )
       )
 
-      , activeTeam && (
+      , CALENDAR_FEED_LIVE && activeTeam && (
         React.createElement('div', { className: "card",}
           , React.createElement('div', { className: "field-label", style: { marginBottom: 8 },}, "Subscribe to the Team Calendar"    )
           , React.createElement('div', { className: "lock-note", style: { marginBottom: 10 },}, "Add this once to Google Calendar, Outlook, or Apple Calendar as a "
@@ -2840,9 +2864,9 @@ function GroupsHub({ session, onSignOut, initialView }) {
           )
 
           , scheduleHere === "loading" && React.createElement('div', { className: "loading-row",}, "Loading events…" )
-          , (scheduleHere === "error" || scheduleHere === "partial") && (
+          , ["error", "partial", "denied"].includes(scheduleHere) && (
             React.createElement('div', { className: "lock-note", role: "status", style: { marginTop: 10 },}
-              , scheduleHere === "partial" ? "RSVP counts couldn't be loaded." : upcomingEvents.length ? "Couldn't refresh the schedule. It may be out of date." : "Couldn't load the schedule."
+              , scheduleHere === "denied" ? "Your access to this team couldn't be confirmed." : scheduleHere === "partial" ? "RSVP counts couldn't be loaded." : upcomingEvents.length ? "Couldn't refresh the schedule. It may be out of date." : "Couldn't load the schedule."
               , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: loadEvents,}, "Try Again")
             )
           )
@@ -2851,7 +2875,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
           , React.createElement('div', { className: "event-list",}
             , upcomingEvents.map((ev) => {
               const rsvp = rsvpMap[ev.id] || { yes: "–", no: "–", mine: null };
-              const saving = rsvpSave[ev.id] || {};
+              const saving = rsvpSave[`${userId}:${ev.id}`] || {};
               return (
                 React.createElement('div', { key: ev.id, className: "event-row",}
                   , React.createElement('div', { className: "event-row-top",}
@@ -2865,8 +2889,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
                     , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", title: "Delete event" , "aria-label": `Delete ${ev.title}`, onClick: () => { setDeleteNote(""); setDeletingEventId(ev.id); },}, "×")
                   )
                   , React.createElement('div', { className: "event-rsvp-row",}
-                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !!saving.saving, onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes, ")")
-                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !!saving.saving, onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no, ")")
+                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes, ")")
+                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no, ")")
                   )
                   , (saving.saving || saving.note) && React.createElement('div', { className: saving.note ? "error-text" : "lock-note", role: "status", style: { marginTop: 6 },}, saving.note || "Saving…")
                   , deletingEventId === ev.id && (
@@ -5584,6 +5608,9 @@ function ConfirmEmailRow({ email, player, onAnswer }) {
     )
   );
 }
+
+// The calendar feed function isn't deployed, so its links don't work. Turn on once it is.
+const CALENDAR_FEED_LIVE = false;
 
 // A random UUID. crypto.randomUUID isn't available on iPhones before iOS 15.4.
 function newRowId() {
