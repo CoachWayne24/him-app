@@ -1777,7 +1777,266 @@ function useScopedTeamSchedule(sb, userId, activeTeamId, role) {
   const view = snapshot.scope===scope && snapshot.generation===generation ? snapshot : empty;
   // Check immediately before any legacy schedule action, not after an asynchronous response.
   const canAct = ()=>mounted.current && current.current.scope===scope && current.current.generation===generation && view.status==="ok" && confirmed.current?.scope===scope && confirmed.current?.generation===generation && confirmed.current?.ticket===serial.current;
-  return {events:view.events,rsvpMap:view.rsvpMap,status:view.status,loadEvents,canAct};
+  return {events:view.events,rsvpMap:view.rsvpMap,status:view.status,loadEvents,canAct,readStamp:view.status==="ok"?confirmed.current?.ticket:null};
+}
+
+function himImportPreview(ics, team, existing) {
+  if(typeof ics!=="string" || ics.length>1000000 || !team) throw Error("Invalid calendar or team");
+  const lines=ics.replace(/^\uFEFF/,"").replace(/\r\n/g,"\n").replace(/\r/g,"\n").replace(/\n[ \t]/g,"").split("\n");
+  const first=lines.find(x=>x.trim()), last=[...lines].reverse().find(x=>x.trim());
+  if(first?.toUpperCase()!=="BEGIN:VCALENDAR"||last?.toUpperCase()!=="END:VCALENDAR") throw Error("Expected an .ics calendar");
+  const seen=new Map(existing.filter(x=>x.team===team&&x.uid).map(x=>[x.uid,{...x}]));
+  const pending=new Map(), out=[];
+  const val=(p)=>p?.v.replace(/\\([nN,;\\])/g,(_,c)=>c.toLowerCase()==="n"?"\n":c);
+  const date=(p)=>{
+    const m=/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)$/.exec(p?.v??"");
+    if(!m) throw Error("Unsupported or missing date/time");
+    const [y,mo,d,h,min,s]=m.slice(1,7).map(Number);
+    const utc=Date.UTC(y,mo-1,d,h,min,s), a=new Date(utc);
+    if(a.getUTCFullYear()!==y||a.getUTCMonth()!==mo-1||a.getUTCDate()!==d||h>23||min>59||s>59) throw Error("Invalid date/time");
+    const params=new Map();
+    for(const piece of (p.params?p.params.split(";"):[])){
+      const pair=/^(TZID|VALUE)=(?:"([^"]+)"|([^"]+))$/i.exec(piece), key=pair?.[1].toUpperCase();
+      if(!key||params.has(key))throw Error("Unsupported or repeated calendar time parameter");
+      params.set(key,pair[2]??pair[3]);
+    }
+    if(params.has("VALUE")&&params.get("VALUE").toUpperCase()!=="DATE-TIME")throw Error("Expected DATE-TIME");
+    const tz=params.get("TZID");
+    if(m[7]&&!tz)return a.toISOString();
+    if(!tz||!/^([A-Za-z_]+(?:\/[A-Za-z_+-]+)+)$/.test(tz)||m[7])throw Error("Unsupported calendar time zone");
+    const formatter=new Intl.DateTimeFormat("en-US",{timeZone:tz,year:"numeric",month:"numeric",day:"numeric",hour:"numeric",minute:"numeric",second:"numeric",hourCycle:"h23"});
+    const wall=(ms)=>{
+      const parts=Object.fromEntries(formatter.formatToParts(ms).map(v=>[v.type,Number(v.value)]));
+      return Date.UTC(parts.year,parts.month-1,parts.day,parts.hour,parts.minute,parts.second);
+    };
+    const offsets=new Set([-36,0,36].map(k=>{const probe=utc+k*3600000;return wall(probe)-probe;}));
+    const candidates=[...offsets].map(o=>utc-o).filter(ms=>wall(ms)===utc);
+    if(candidates.length!==1)throw Error("Ambiguous or nonexistent local time");
+    return new Date(candidates[0]).toISOString();
+  };
+  let props=null, stack=[], bad="";
+  const append=(p)=>{
+    try {
+      if(bad)throw Error(bad);
+      if(p.RRULE||p.RDATE||p.EXDATE||p["RECURRENCE-ID"]||p.DURATION||p.STATUS?.v.toUpperCase()==="CANCELLED") throw Error("Unsupported recurrence, duration, or cancellation");
+      const uid=p.UID?.v.trim(), title=val(p.SUMMARY)?.trim(), loc=val(p.LOCATION)??"";
+      if(!uid||!title)throw Error("Missing UID or title");
+      const start=date(p.DTSTART), end=p.DTEND?date(p.DTEND):null;
+      if(end&&end<=start)throw Error("End must follow start");
+      const event={team,uid,title,loc,start,end}, known=seen.get(uid), prior=pending.get(uid);
+      const equal=(a,b)=>["start","end","title","loc"].every(k=>(a[k]??"")===(b[k]??""));
+      if(known){out.push({status:equal(known,event)?"duplicate":"changed",event,original:known});return}
+      if(prior){
+        if(equal(prior.event,event)){out.push({status:"duplicate",event});return}
+        prior.status="conflict"; out.push({status:"conflict",event});return;
+      }
+      const row={status:"new",event}; pending.set(uid,row); out.push(row);
+    } catch(e){out.push({status:"unsupported",title:val(p.SUMMARY),reason:String(e.message)});}
+  };
+  for(const line of lines){
+    if(!line)continue;
+    const i=line.indexOf(":"); if(i<0){if(props&&stack.length===2) bad="Malformed event property";continue;}
+    const [raw,...rest]=line.slice(0,i).split(";"), key=raw.toUpperCase(), v=line.slice(i+1);
+    if(key==="BEGIN"){stack.push(v.toUpperCase());if(stack.length===2&&stack[0]==="VCALENDAR"&&stack[1]==="VEVENT"){props=Object.create(null);bad="";}continue}
+    if(key==="END"){if(stack.pop()!==v.toUpperCase())throw Error("Mismatched calendar block");if(props&&stack.length===1){append(props);props=null;}continue;}
+    if(props&&stack.length===2){
+      if(Object.hasOwn(props,key)&&/^(UID|SUMMARY|LOCATION|DTSTART|DTEND|STATUS)$/.test(key))bad="Ambiguous repeated property";
+      props[key]={v,params:rest.join(";")};
+    }
+  }
+  if(stack.length)throw Error("Unclosed calendar block");
+  return out;
+}
+function himStreamEdit({event,team,isCoach,url}){
+  if(!isCoach||!event||event.team!==team||event.kind!=="game")throw Error("Not an editable game");
+  const raw=url.trim(); if(!raw)return {...event,streamUrl:null};
+  const safe=new URL(raw);
+  if(!/^https:\/\//i.test(raw)||safe.protocol!=="https:"||!safe.hostname||safe.username||safe.password)throw Error("Use an HTTPS link without embedded credentials");
+  return {...event,streamUrl:safe.href};
+}
+if(typeof module!=="undefined")module.exports={himImportPreview,himStreamEdit};
+
+
+// Local review adapter; server endpoints are proposed, not installed.
+// Existing native schedule fields mapped without invented calendar_uid/end_time columns.
+const calendarNorm=v=>String(v??"").trim().replace(/\s+/g," ").toLowerCase();
+const calendarValid=e=>e&&typeof e.uid==="string"&&e.uid.length>0&&e.uid.length<=512&&typeof e.title==="string"&&e.title.trim()&&e.title.length<=200&&typeof e.loc==="string"&&e.loc.length<=300&&Number.isFinite(Date.parse(e.start))&&(!e.end||Number.isFinite(Date.parse(e.end)));
+// Narrow pre-parser structure and timezone guard; original parser bytes stay unchanged.
+// We cannot claim an embedded VTIMEZONE matches the device's IANA rules.
+function calendarGuard(source){
+ if(typeof source!=="string"||source.length>1000000||/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(source))throw Error("Invalid calendar text");
+ const lines=source.replace(/^\uFEFF/,"").replace(/\r\n/g,"\n").replace(/\r/g,"\n").replace(/\n[ \t]/g,"").split("\n");
+ const stack=[],events=[],zones=new Set(),method=[],versions=[];let root=0,closed=false,event=null,zone=null;
+ for(const line of lines){
+  if(!line.trim())continue;
+  const i=line.indexOf(":");if(i<0)throw Error("Malformed calendar property");
+  const raw=line.slice(0,i),key=raw.split(";")[0].toUpperCase(),value=line.slice(i+1);
+  if(key==="BEGIN"||key==="END"){
+   if(raw.toUpperCase()!==key)throw Error("Malformed calendar block");
+   const kind=value.toUpperCase();
+   if(key==="BEGIN"){
+    if(!stack.length){if(closed||kind!=="VCALENDAR")throw Error("Expected one calendar");root++;}
+    else if(stack.length===1){if(!["VEVENT","VTIMEZONE"].includes(kind))throw Error("Unsupported calendar component");}
+    else if(stack.length===2){if(stack[1]==="VEVENT"&&kind!=="VALARM"||stack[1]==="VTIMEZONE"&&!["STANDARD","DAYLIGHT"].includes(kind))throw Error("Unsupported nested calendar component");}
+    else throw Error("Unsupported nested calendar block");
+    stack.push(kind);
+    if(stack.length===2&&kind==="VEVENT"){event={uid:null,uidCount:0,uidValues:[],zones:[],status:null,statusCount:0,reason:null};}
+    if(stack.length===2&&kind==="VTIMEZONE")zone={ids:[]};
+   }else{
+    if(stack.at(-1)!==kind)throw Error("Mismatched calendar block");
+    if(stack.length===2&&kind==="VEVENT"){events.push(event);event=null;}
+    if(stack.length===2&&kind==="VTIMEZONE"){
+      if(zone.ids.length!==1||!zone.ids[0]||zones.has(zone.ids[0].toLowerCase()))throw Error("Ambiguous embedded time zone");
+      zones.add(zone.ids[0].toLowerCase());zone=null;
+    }
+    stack.pop();if(!stack.length)closed=true;
+   }
+   continue;
+  }
+  if(!stack.length)throw Error("Content outside calendar");
+  if(stack.length===1&&key==="METHOD")method.push(value.trim().toUpperCase());
+  if(stack.length===1&&key==="VERSION")versions.push(value.trim());
+  if(zone&&stack.length===2&&key==="TZID")zone.ids.push(value.trim());
+  if(event&&stack.length===2){
+   if(key==="UID"){event.uidCount++;event.uid=value.trim();event.uidValues.push(event.uid);if(raw.toUpperCase()!=="UID")event.reason="Unsupported UID parameters";}
+   if(key==="STATUS"){event.statusCount++;event.status=value.trim().toUpperCase();}
+   if(["DTSTART","DTEND"].includes(key)){
+    for(const param of raw.split(";").slice(1)){
+      const m=/^TZID=(?:"([^"]+)"|(.+))$/i.exec(param);if(m)event.zones.push((m[1]??m[2]).toLowerCase());
+    }
+   }
+   if(/\.(UID|DTSTART|DTEND|STATUS|RRULE|RDATE|EXDATE|RECURRENCE-ID)$/i.test(key))event.reason="Unsupported grouped event property";
+  }
+ }
+ if(root!==1||!closed||stack.length)throw Error("Expected one complete calendar");
+ if(versions.length!==1||versions[0]!=="2.0")throw Error("Expected iCalendar version 2.0");
+ if(method.length>1||method.some(x=>x!=="PUBLISH"))throw Error("Unsupported calendar method; no events imported");
+ for(const e of events){
+  if(e.uidCount!==1)e.reason="Missing or ambiguous event UID";
+  if(e.statusCount>1||e.status!==null&&e.status!=="CONFIRMED")e.reason="Unconfirmed or cancelled event — review outside import";
+  if(e.zones.some(z=>zones.has(z)))e.reason="Embedded time zone not verified; export UTC or review manually";
+ }
+ return events;
+}
+function guardedCalendarRows(source,team){
+ const meta=calendarGuard(source),rows=himImportPreview(source,team,[]);
+ if(rows.length!==meta.length)throw Error("Cannot safely match calendar entries");
+ const badUIDs=new Set();
+ for(let i=0;i<rows.length;i++){
+  const m=meta[i],r=rows[i];
+  if(m.reason||r.status==="unsupported"||r.status==="conflict")for(const uid of m.uidValues)if(uid)badUIDs.add(uid);
+ }
+ for(let i=0;i<rows.length;i++){
+  const m=meta[i],r=rows[i];
+  if(m.reason||m.uidValues.some(uid=>badUIDs.has(uid))&&r.status!=="unsupported"){
+   r.status="unsupported";r.reason=m.reason||"Another entry with this UID is conflicting or unsupported";
+  }
+ }
+ return rows;
+}
+
+function nativeCalendarPreview(source,team,events){
+ if(!team||!Array.isArray(events)||events.some(e=>e.team_id!==team))throw Error("Team schedule unavailable");
+ // The established parser rejects unsupported time, recurrence and cancellation, never guesses.
+ const rows=guardedCalendarRows(source,team);
+ if(rows.length>200)throw Error("Upload at most 200 calendar entries");
+ const matches=events.map(e=>({title:e.title,start:e.start_time,loc:e.location})), proposals=[];
+ for(let i=0;i<rows.length;i++){
+  const r=rows[i],e=r.event;
+  if(r.status==="new"&&!calendarValid(e)){r.status="unsupported";r.reason="Missing or oversized event data";}
+  if(r.status!=="new")continue;
+  const match=matches.some(v=>Date.parse(v.start)===Date.parse(e.start)&&calendarNorm(v.title)===calendarNorm(e.title)&&
+   (!calendarNorm(v.loc)||!calendarNorm(e.loc)||calendarNorm(v.loc)===calendarNorm(e.loc)));
+  if(match)r.status="possible";else matches.push(e);
+  proposals.push({row:i,uid:e.uid,title:e.title,start_time:e.start,calendar_end:e.end,location:e.loc.trim()||null,event_type:"other"});
+ }
+ if(proposals.length>100)throw Error("Upload at most 100 new events at a time");
+ return {rows,proposals};
+}
+function validCalendarPlan(r,a){
+ const d=r?.data;
+ if(r?.error||!exactFields(d,["team_id","viewer_id","role","plan_token","rows"])||d.team_id!==a.team||d.viewer_id!==a.user||d.role!=="coach"||!Array.isArray(d.rows)||d.rows.length!==a.proposals.length)return null;
+ const seen=new Set(),ready=[];
+ for(const row of d.rows){
+  const p=a.proposals.find(x=>x.row===row?.row);
+  if(!p||seen.has(row.row)||!exactFields(row,["row","uid","status","title","start_time","calendar_end","location","event_type"])||["uid","title","start_time","calendar_end","location","event_type"].some(k=>row[k]!==p[k])||!["ready","duplicate","possible","changed","held"].includes(row.status))return null;
+  seen.add(row.row);if(row.status==="ready"){if(a.rows[row.row]?.status==="possible")return null;ready.push(p);}
+ }
+ if((ready.length&&!(typeof d.plan_token==="string"&&d.plan_token.length>0&&d.plan_token.length<=256))||(!ready.length&&d.plan_token!==null))return null;
+ return {rows:d.rows,ready,token:d.plan_token};
+}
+function calendarReceipt(r,a){
+ if(scheduleDenied(r))return "denied";
+ const d=r?.data;
+ if(r?.error||!exactFields(d,["team_id","viewer_id","role","attempt_id","outcome","events"])||d.team_id!==a.team||d.viewer_id!==a.user||d.role!=="coach"||d.attempt_id!==a.attempt)return "unknown";
+ if(d.outcome==="rejected"&&Array.isArray(d.events)&&d.events.length===0)return "rejected";
+ if(d.outcome!=="applied"||!Array.isArray(d.events)||d.events.length!==a.ready.length)return "unknown";
+ const ids=new Set(),rows=new Set();
+ for(const e of d.events){
+  const p=a.ready.find(p=>p.row===e?.row);
+  if(!p||!exactFields(e,["row","uid","event_id","team_id","created_by","title","start_time","calendar_end","location","event_type"])||rows.has(e.row)||ids.has(e.event_id)||
+    typeof e.event_id!=="string"||!e.event_id||e.uid!==p.uid||e.team_id!==a.team||e.created_by!==a.user||e.title!==p.title||e.start_time!==p.start_time||e.calendar_end!==p.calendar_end||e.location!==p.location||e.event_type!=="other")return "unknown";
+  rows.add(e.row);ids.add(e.event_id);
+ }
+ return "applied";
+}
+function useNativeCalendarUpload(sb,user,team,role,schedule){
+ const owner=useRef({user,scope:null,visit:0,records:new Map()}),mounted=useRef(true),active=useRef(null),[,render]=useState(0);
+ useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;owner.current.records.clear();};},[]);
+ if(owner.current.user!==user)owner.current={user,scope:null,visit:owner.current.visit+1,records:new Map()};
+ const s=owner.current,key=user&&team&&role==="coach"?JSON.stringify([user,team]):null,pending=a=>["sending","unknown","checking"].includes(a?.state);
+ if(s.scope!==key){const prior=s.records.get(s.scope);if(prior&&!pending(prior))s.records.delete(s.scope);s.scope=key;s.visit++;}
+ if(user&&team&&(role!=="coach"||schedule.status==="denied"))s.records.delete(JSON.stringify([user,team]));
+ const visit=s.visit,record=s.records.get(key);
+ active.current={key,schedule};
+ const current=()=>mounted.current&&owner.current===s&&s.scope===key&&s.visit===visit&&!!key;
+ const owns=a=>mounted.current&&owner.current===s&&s.records.get(key)===a;
+ const update=()=>{if(mounted.current)render(v=>v+1);};
+ const fresh=()=>current()&&schedule.canAct();
+ const choose=async(file)=>{
+  if(!fresh()||pending(s.records.get(key))||!file)return;
+  const a={user,team,filename:file.name,state:"reading",rows:[],notice:"Reading calendar…"};s.records.set(key,a);update();
+  try{
+   if(!/\.ics$/i.test(file.name)||file.size>1000000||file.size<1)throw Error("Choose an .ics file up to 1 MB");
+   const raw=await file.arrayBuffer();if(!owns(a)||!current())return;
+   const text=new TextDecoder("utf-8",{fatal:true}).decode(raw);
+   const parsed=nativeCalendarPreview(text,team,schedule.events);if(!fresh())throw Error("Schedule changed. Choose the file again.");
+   Object.assign(a,parsed);a.readStamp=schedule.readStamp;a.state="planning";a.notice="Checking for existing events…";update();
+   if(!a.proposals.length){a.state="held";a.notice="No new events ready; existing or unsupported entries were not changed.";update();return;}
+   const r=await sb.rpc("review_calendar_import_plan_v1",{_team_id:team,_rows:a.proposals});
+   if(!owns(a)||!current())return;
+   if(scheduleDenied(r)){a.state="held";a.rows=[];a.notice="Team access could not be confirmed. Nothing imported.";update();await schedule.loadEvents();return;}
+   if(!fresh()||active.current.schedule.readStamp!==a.readStamp)throw Error("Schedule changed. Choose the file again. Nothing imported.");
+   const verified=validCalendarPlan(r,a);if(!verified)throw Error("Import eligibility not confirmed. Nothing imported.");
+   for(const x of verified.rows)a.rows[x.row].status=x.status;
+   Object.assign(a,verified); // keep the parsed UI rows; verified statuses mapped above
+   // verified.rows only describes submitted rows, restore parsed display rows.
+   a.rows=parsed.rows;a.state=verified.ready.length?"ready":"held";a.notice=verified.ready.length?"Review dates and courts. New events start as Other.":"No new events ready. Nothing imported.";update();
+  }catch(e){if(owns(a)&&current()){a.state="held";a.notice=String(e.message||"Calendar unavailable. Nothing imported.");update();}}
+ };
+ const finish=async(a,r)=>{
+  if(!owns(a))return;
+  const result=calendarReceipt(r,a);
+  if(result==="applied"||result==="rejected"){
+   a.state=result;a.notice=result==="applied"?`Import confirmed: ${a.ready.length} new event(s).`:"Import rejected; no events added by this request. Choose the file again after refresh.";
+   if(active.current.key===key){const p=active.current.schedule.loadEvents();update();await p;}else update();
+  }else{a.state="unknown";a.notice="Import not confirmed. Check status before uploading again.";update();if(result==="denied"&&active.current.key===key)await active.current.schedule.loadEvents();}
+ };
+ const confirm=async()=>{
+  const a=s.records.get(key);if(!fresh()||a?.state!=="ready"||!a.ready.length)return;
+  if(schedule.readStamp!==a.readStamp){a.state="held";a.notice="Schedule changed. Choose the file again. Nothing imported.";update();return;}
+  a.state="sending";a.attempt=crypto.randomUUID();a.notice="Importing events…";update();
+  let r;try{r=await sb.rpc("review_confirm_calendar_import_v1",{_team_id:team,_plan_token:a.token,_attempt_id:a.attempt});}catch{r=null}
+  await finish(a,r);
+ };
+ const check=async()=>{
+  const a=s.records.get(key);if(!fresh()||a?.state!=="unknown")return;
+  a.state="checking";a.notice="Checking import status…";update();
+  let r;try{r=await sb.rpc("review_calendar_import_receipt_v1",{_team_id:team,_attempt_id:a.attempt});}catch{r=null}
+  await finish(a,r);
+ };
+ const cancel=()=>{if(current()&&!pending(s.records.get(key))){s.records.delete(key);update();}};
+ return{record:current()?record:null,choose,confirm,check,cancel,pending:pending(record)};
 }
 
 function GroupsHub({ session, onSignOut, initialView }) {
@@ -1895,7 +2154,9 @@ function GroupsHub({ session, onSignOut, initialView }) {
   useEffect(() => { loadRoster(); }, [loadRoster]);
 
   /* -------- team events + RSVPs (availability / headcount) -------- */
-  const {events,rsvpMap,status:scheduleStatus,loadEvents,canAct:canScheduleAct} = useScopedTeamSchedule(sb,userId,activeTeamId,activeTeam?.role);
+  const scopedSchedule=useScopedTeamSchedule(sb,userId,activeTeamId,activeTeam?.role);
+  const {events,rsvpMap,status:scheduleStatus,loadEvents,canAct:canScheduleAct}=scopedSchedule;
+  const calendarUpload=useNativeCalendarUpload(sb,userId,activeTeamId,activeTeam?.role,scopedSchedule);
   const scheduleFresh = scheduleStatus === "ok";
 
   // REVIEW ONLY: legacy raw event/RSVP subscriptions held pending an authorized
@@ -1903,7 +2164,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   // Manual refresh and confirmed writes continue to invoke loadEvents.
   // Do not publish until realtime parity/old-client access fence is proven.
   const createEvent = async () => {
-    if (!canScheduleAct() || activeTeam?.role !== "coach" || !newEventTitle.trim() || !newEventDate || !newEventTime || !activeTeamId) return;
+    if (calendarUpload.pending || !canScheduleAct() || activeTeam?.role !== "coach" || !newEventTitle.trim() || !newEventDate || !newEventTime || !activeTeamId) return;
     setBusy(true);
     try {
       const startTime = new Date(`${newEventDate}T${newEventTime}`).toISOString();
@@ -1920,7 +2181,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const importBulkEvents = async () => {
-    if (!canScheduleAct() || activeTeam?.role !== "coach") return;
+    if (calendarUpload.pending || !canScheduleAct() || activeTeam?.role !== "coach") return;
     const lines = bulkEventsText.split("\n").map((l) => l.trim()).filter(Boolean);
     if (lines.length === 0) return;
     const validTypes = ["practice", "game", "other"];
@@ -1956,7 +2217,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const deleteEvent = async (eventId) => {
-    if (!canScheduleAct() || activeTeam?.role !== "coach" || !events.some(e=>e.id===eventId)) return;
+    if (calendarUpload.pending || !canScheduleAct() || activeTeam?.role !== "coach" || !events.some(e=>e.id===eventId)) return;
     setBusy(true);
     try {
       await sb.from("team_events").delete().eq("id", eventId);
@@ -2781,6 +3042,24 @@ function GroupsHub({ session, onSignOut, initialView }) {
             )
           )
 
+          , activeTeam?.role === "coach" && React.createElement('div',{className:"new-group-form",style:{marginTop:12}}
+            , React.createElement('label',{className:"field-label",htmlFor:"team-calendar-upload"},"Upload calendar (.ics)")
+            , React.createElement('input',{id:"team-calendar-upload",type:"file",className:"text-input",accept:".ics,text/calendar",style:{width:"100%",minHeight:44,boxSizing:"border-box"},disabled:!scheduleFresh||calendarUpload.pending||busy,onChange:e=>{const file=e.target.files?.[0];e.target.value="";void calendarUpload.choose(file);}})
+            , calendarUpload.record && React.createElement('div',null
+              , React.createElement('div',{className:"field-label"},"Team: ",activeTeam.team.name)
+              , React.createElement('div',{className:"lock-note",style:{overflowWrap:"anywhere"}},calendarUpload.record.filename)
+              , React.createElement('div',{className:"lock-note"},"Time zone: ",Intl.DateTimeFormat().resolvedOptions().timeZone)
+              , React.createElement('div',{className:"lock-note",role:"status"},calendarUpload.record.notice)
+              , calendarUpload.record.rows.map((r,i)=>React.createElement('div',{key:i,className:"event-row",style:{overflowWrap:"anywhere"}}
+                , React.createElement('div',{className:"event-title"},r.event?.title||r.title||"Unsupported event")
+                , r.event && React.createElement('div',{className:"event-meta"},new Date(r.event.start).toLocaleString(),r.event.loc?" · "+r.event.loc:"")
+                , React.createElement('div',{className:"lock-note"},({ready:"Ready to add · Other",new:"Checking match",possible:"Possible match — held",duplicate:"Duplicate — unchanged",changed:"Changed — held",conflict:"Conflicting entries — held",held:"Needs review — held",unsupported:"Unsupported — held"})[r.status]||r.status,r.reason?" · "+r.reason:"")
+              ))
+              , calendarUpload.record.state==="ready" && React.createElement('button',{className:"generate-btn",disabled:!scheduleFresh||busy,onClick:calendarUpload.confirm},"Confirm import (",calendarUpload.record.ready.length,")")
+              , calendarUpload.record.state==="unknown" && React.createElement('button',{className:"small-btn",disabled:!scheduleFresh,onClick:calendarUpload.check},"Check import status")
+              , !calendarUpload.pending && React.createElement('button',{className:"small-btn",onClick:calendarUpload.cancel},"Close calendar preview")
+            )
+          )
           , showBulkEvents && (
             React.createElement('div', { className: "new-group-form", style: { marginTop: 12 },}
               , React.createElement('div', { className: "lock-note", style: { marginBottom: 8 },}, "One event per line: "
@@ -2793,7 +3072,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                   , bulkEventsErrors.map((e, i) => React.createElement('div', { key: i,}, e))
                 )
               )
-              , React.createElement('button', { className: "generate-btn", disabled: busy || !scheduleFresh, onClick: importBulkEvents,}, busy ? "Importing…" : "Import Events")
+              , React.createElement('button', { className: "generate-btn", disabled: busy || !scheduleFresh || calendarUpload.pending, onClick: importBulkEvents,}, busy ? "Importing…" : "Import Events")
             )
           )
 
@@ -2825,7 +3104,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                 , React.createElement('label', { className: "field-label",}, "Location (optional)" )
                 , React.createElement('input', { className: "text-input", value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
               )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !scheduleFresh, onClick: createEvent,}, busy ? "Creating…" : "Create Event")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !scheduleFresh || calendarUpload.pending, onClick: createEvent,}, busy ? "Creating…" : "Create Event")
             )
           )
 
@@ -2847,7 +3126,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                         , ev.location ? ` · ${ev.location}` : ""
                       )
                     )
-                    , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", title: "Delete event", disabled: !scheduleFresh, onClick: () => deleteEvent(ev.id),}, "×")
+                    , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", title: "Delete event", disabled: busy || !scheduleFresh || calendarUpload.pending, onClick: () => deleteEvent(ev.id),}, "×")
                   )
                   , React.createElement('div', { className: "event-rsvp-row",}
                     , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !scheduleFresh, onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes ?? "—", ")")
