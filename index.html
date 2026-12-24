@@ -6198,15 +6198,19 @@ function App() {
   const joinRequestsTurn = useRef(0); // only the newest read may show its result
   const [joinRequestsFor, setJoinRequestsFor] = useState(null); // the account and team the list on screen belongs to
   const joinScope = (teamId) => (gSession ? `${gSession.user.id}:${teamId}` : null);
-  const [joinRequestsFailed, setJoinRequestsFailed] = useState(false);
+  const [joinRequestsFailed, setJoinRequestsFailed] = useState(""); // what went wrong, if anything
   const [joinRequestAction, setJoinRequestAction] = useState({}); // requestId -> { working, note }
-  // The full pending list for one team, or null if it can't be trusted.
+  // The full pending list for one team, null if it can't be trusted, or "not-coach".
   const readPendingRequests = async (teamId) => {
     try {
       const { data, error, count } = await sb.from("team_join_requests").select("*", { count: "exact" }).eq("team_id", teamId).eq("status", "pending").order("requested_at", { ascending: false });
       if (error || !Array.isArray(data) || count !== data.length) return null;
       if (new Set(data.map((r) => r.id)).size !== data.length) return null;
-      return data.every((r) => r.id && r.team_id === teamId && r.status === "pending") ? data : null;
+      if (!data.every((r) => r.id && r.team_id === teamId && r.status === "pending")) return null;
+      // An empty list can also mean this account isn't a coach here any more, so check that too.
+      const me = await sb.from("team_members").select("team_id, user_id, role").eq("team_id", teamId).eq("user_id", gSession.user.id);
+      if (me.error || !Array.isArray(me.data)) return null;
+      return me.data.length === 1 && me.data[0].team_id === teamId && me.data[0].user_id === gSession.user.id && me.data[0].role === "coach" ? data : "not-coach";
     } catch (e42) { return null; }
   };
   const loadJoinRequests = async (teamId) => {
@@ -6215,9 +6219,9 @@ function App() {
     setJoinRequestsLoading(true);
     const rows = await readPendingRequests(teamId);
     if (turn !== joinRequestsTurn.current) return;
-    setPendingJoinRequests(rows || []);
+    setPendingJoinRequests(Array.isArray(rows) ? rows : []);
     setJoinRequestsFor(joinScope(teamId));
-    setJoinRequestsFailed(!rows);
+    setJoinRequestsFailed(rows === "not-coach" ? "Your coach access to this team couldn't be confirmed." : rows ? "" : "Couldn't load join requests.");
     setJoinRequestsLoading(false);
   };
   useEffect(() => {
@@ -6255,17 +6259,14 @@ function App() {
       if (!error && Array.isArray(data) && data.length === 1 && data[0].id === request.id && data[0].team_id === request.team_id) status = data[0].status;
     } catch (e) {}
     const answered = status === "approved" || status === "denied";
-    // If it can't be read any more, the full pending list decides, and we don't claim how it was answered.
-    const pending = answered ? null : await readPendingRequests(request.team_id);
-    const gone = !!pending && !pending.some((r) => r.id === request.id);
-    if (!answered && !gone) {
-      note({ note: pending || status === "pending" ? (failure && failure.message) || `That request wasn't ${approve ? "approved" : "denied"}. Please try again.` : "We couldn't confirm whether that saved. Check your connection and refresh." });
+    // Not seeing the request isn't proof of anything. It stays listed until a fresh list says otherwise.
+    if (!answered) {
+      note({ note: status === "pending" ? (failure && failure.message) || `That request wasn't ${approve ? "approved" : "denied"}. Please try again.` : "We couldn't confirm whether that saved. Refresh the list before trying again." });
       return;
     }
     note({});
     setPendingJoinRequests((prev) => prev.filter((r) => r.id !== request.id));
-    if (!answered) alert("This request is no longer pending. We couldn't confirm how it was answered.");
-    else if (status !== (approve ? "approved" : "denied")) alert(`This request was already answered: ${status}.`);
+    if (status !== (approve ? "approved" : "denied")) alert(`This request was already answered: ${status}.`);
   };
 
   useEffect(() => {
@@ -9618,7 +9619,7 @@ function App() {
                     , joinRequestsLoading || joinRequestsFor !== joinScope(activeId) ? (
                       React.createElement('div', { className: "loading-row",}, "Loading…")
                     ) : joinRequestsFailed ? (
-                      React.createElement('div', { className: "lock-note", role: "status",}, "Couldn't load join requests."
+                      React.createElement('div', { className: "lock-note", role: "status",}, joinRequestsFailed
                         , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: () => loadJoinRequests(activeId),}, "Try Again"))
                     ) : pendingJoinRequests.length === 0 ? (
                       React.createElement('div', { className: "empty-state",}, "No pending requests right now."    )
