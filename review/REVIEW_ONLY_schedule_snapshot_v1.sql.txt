@@ -1,0 +1,117 @@
+-- REVIEW ONLY. NOT an automated migration. Do not run without Wayne's explicit
+-- approval and independent review of the actual production catalog, trusted
+-- membership authority, function owner, effective privileges, RLS and grants.
+-- This proposed read contract uses observed production column names. It neither
+-- writes app rows nor changes existing tables/policies/publications. It is not
+-- a production-proven function. No SQL was executed for this draft.
+--
+-- BLOCKING PREREQUISITE: team_members self-insert/update policies may permit
+-- user-chosen roles. Lock down/verify server-controlled admissions and role
+-- mutation before enabling this function. Do not use this as guardian proof.
+-- Also verify one row per (team_id,user_id) and (event_id,user_id), all FK/enum
+-- constraints, legacy counts/history (departed members excluded from current counts, old responses retained),
+-- query payload/window budget, trusted owner able to read complete sets, and
+-- fresh, anonymous, unauthorized, revoked, cross-team authenticated fixtures.
+--
+-- Proposed contract: one stable consistent snapshot, actor from auth.uid(),
+-- no supplied user/role, no raw peer identity/notes/token/history returned.
+-- No CREATE OR REPLACE: unexpected prior function is a deliberate review stop.
+-- Choose least-privilege non-login owner able to read the relevant tables under
+-- audited access rules; no ownership/grant changes before that separate review.
+BEGIN;
+CREATE FUNCTION public.review_team_schedule_snapshot_v1(_team_id uuid)
+RETURNS jsonb
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = pg_catalog
+AS $function$
+DECLARE
+  caller_id uuid := auth.uid();
+  caller_count bigint;
+  caller_role text;
+  result jsonb;
+BEGIN
+  IF caller_id IS NULL OR _team_id IS NULL THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Team access not confirmed';
+  END IF;
+
+  SELECT count(*), min(m.role)
+    INTO caller_count, caller_role
+    FROM public.team_members AS m
+   WHERE m.team_id = _team_id AND m.user_id = caller_id;
+
+  IF caller_count <> 1 OR caller_role IS NULL OR
+     caller_role NOT IN ('parent','coach','admin') THEN
+    RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Team access not confirmed';
+  END IF;
+
+  -- Current-member responses alone enter current counts; departed-member rows are preserved.
+  -- Do not invent a count if current records violate the expected model.
+  IF EXISTS (
+    SELECT 1 FROM public.team_members AS m
+     WHERE m.team_id = _team_id
+     GROUP BY m.user_id
+     HAVING count(*) <> 1 OR
+            count(*) FILTER (WHERE m.role NOT IN ('parent','coach','admin')
+                OR m.role IS NULL) > 0
+  ) OR EXISTS (
+    SELECT 1
+      FROM public.event_rsvps AS r
+      JOIN public.team_events AS e ON e.id = r.event_id
+      JOIN public.team_members AS m
+        ON m.team_id = e.team_id AND m.user_id = r.user_id
+     WHERE e.team_id = _team_id
+       AND (r.response IS NULL OR r.response NOT IN ('yes','no'))
+  ) OR EXISTS (
+    SELECT 1
+      FROM public.event_rsvps AS r
+      JOIN public.team_events AS e ON e.id = r.event_id
+     JOIN public.team_members AS m
+        ON m.team_id = e.team_id AND m.user_id = r.user_id
+     WHERE e.team_id = _team_id
+     GROUP BY r.event_id, r.user_id
+     HAVING count(*) > 1
+  ) THEN
+    RAISE EXCEPTION USING ERRCODE = 'P0001', MESSAGE = 'Schedule integrity could not be confirmed';
+  END IF;
+
+  SELECT jsonb_build_object(
+    'version', 1,
+    'team_id', _team_id,
+    'viewer_id', caller_id,
+    'role', caller_role,
+    'complete', true,
+    'event_count', count(*),
+    'events', coalesce(jsonb_agg(jsonb_build_object(
+      'id', e.id, 'team_id', e.team_id, 'title', e.title,
+      'event_type', e.event_type, 'start_time', e.start_time,
+      'location', e.location, 'yes', a.yes_count, 'no', a.no_count,
+      'mine', a.my_response
+    ) ORDER BY e.start_time, e.id), '[]'::jsonb))
+    INTO result
+    FROM public.team_events AS e
+    CROSS JOIN LATERAL (
+      SELECT count(*) FILTER (WHERE r.response = 'yes') AS yes_count,
+             count(*) FILTER (WHERE r.response = 'no') AS no_count,
+             max(r.response) FILTER (WHERE r.user_id = caller_id) AS my_response
+        FROM public.event_rsvps AS r
+        JOIN public.team_members AS m
+          ON m.team_id = e.team_id AND m.user_id = r.user_id
+       WHERE r.event_id = e.id
+    ) AS a
+   WHERE e.team_id = _team_id;
+
+  -- Do not claim the function is enabled until the browser RPC envelope is
+  -- tested as actual signed-in coach/admin/parent and forbidden actors.
+  RETURN result;
+END
+$function$;
+REVOKE ALL ON FUNCTION public.review_team_schedule_snapshot_v1(uuid) FROM PUBLIC, anon;
+GRANT EXECUTE ON FUNCTION public.review_team_schedule_snapshot_v1(uuid) TO authenticated;
+COMMIT;
+
+-- Remaining separate release gates: secure membership/guardian authority,
+-- verified query budget + safe error handling, membership invalidation,
+-- payload-free team-scoped Realtime with revocation/reconnect, legacy raw
+-- writer/read fence and no fallback that restores insecure grants.

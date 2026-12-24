@@ -1700,6 +1700,94 @@ function Linkify({ text }) {
   );
 }
 
+// Scoped schedule read only. No new database schema or transport.
+const scheduleDenied = r => [401,403].includes(r?.status) || ["42501","PGRST301","PGRST302"].includes(r?.error?.code);
+const scheduleRows = r => !!r && !r.error && Array.isArray(r.data) && Number.isSafeInteger(r.count) && r.count === r.data.length;
+// Review-only server response contract. No RPC exists in production.
+// Actor identity comes from verified backend authentication, not a requested user id.
+const scheduleRoles = ["parent","coach","admin"];
+const exactFields=(value,fields)=>!!value&&typeof value==="object"&&!Array.isArray(value)&&
+  Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k));
+function decodeScheduleAggregate(r,scope){
+  const denied=()=>({status:"denied"}), bad=()=>({status:"unavailable"});
+  if(scheduleDenied(r))return denied();
+  if(!r||r.error||!exactFields(r.data,["version","team_id","viewer_id","role","complete","event_count","events"]))return bad();
+  const d=r.data;
+  if(d.team_id!==scope.team||d.viewer_id!==scope.user||d.role!==scope.role)return denied();
+  if(d.version!==1||d.complete!==true||!Array.isArray(d.events)||!Number.isSafeInteger(d.event_count)||d.event_count!==d.events.length)return bad();
+  const ids=new Set(),events=[],rsvpMap=Object.create(null);
+  let partial=false;
+  for(const e of d.events){
+    if(!exactFields(e,["id","team_id","title","event_type","start_time","location","yes","no","mine"]))return bad();
+    if(e.team_id!==scope.team)return denied();
+    if(typeof e.id!=="string"||!e.id||ids.has(e.id))return bad();
+    ids.add(e.id);
+    if(typeof e.title!=="string"||!e.title.trim()||
+      !["practice","game","other"].includes(e.event_type)||typeof e.start_time!=="string"||!Number.isFinite(Date.parse(e.start_time))||
+      !(e.location===null||typeof e.location==="string")){partial=true;continue;}
+    if(!Number.isSafeInteger(e.yes)||e.yes<0||
+      !Number.isSafeInteger(e.no)||e.no<0||!Number.isSafeInteger(e.yes+e.no)||
+      ![null,"yes","no"].includes(e.mine)||(e.mine==="yes"&&e.yes===0)||(e.mine==="no"&&e.no===0))return bad();
+    events.push({id:e.id,team_id:e.team_id,title:e.title,event_type:e.event_type,start_time:e.start_time,location:e.location});
+    rsvpMap[e.id]={yes:e.yes,no:e.no,mine:e.mine};
+  }
+  return {status:partial?"partial":"ok",events,rsvpMap};
+}
+
+function useScopedTeamSchedule(sb, userId, activeTeamId, role) {
+  const scope = userId && activeTeamId && scheduleRoles.includes(role) ? JSON.stringify([userId,activeTeamId,role]) : null;
+  const current = useRef({scope:null,generation:0});
+  if (current.current.scope !== scope) current.current = {scope,generation:current.current.generation+1};
+  const generation = current.current.generation;
+  const serial = useRef(0), mounted = useRef(true), confirmed = useRef(null);
+  const empty = {status:"loading",scope:null,generation:-1,events:[],rsvpMap:{}};
+  const [snapshot,setSnapshot] = useState(empty);
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;serial.current++;};},[]);
+  const loadEvents = useCallback(async()=>{
+    if (!mounted.current || current.current.scope !== scope || current.current.generation !== generation) return;
+    const ticket = ++serial.current;
+    confirmed.current = null;
+    const still = ()=>mounted.current && serial.current===ticket && current.current.scope===scope && current.current.generation===generation;
+    const publish = (status,events=[],rsvpMap={})=>{
+      if(!still())return;
+      confirmed.current = status==="ok" ? {scope,generation,ticket} : null;
+      setSnapshot(prev => (status==="loading"||status==="unavailable") && prev.scope===scope && prev.generation===generation
+        ? {...prev,status} : {status,scope,generation,events,rsvpMap});
+    };
+    if(!scope){publish("denied");return;}
+    publish("loading");
+    const membership = async()=>{
+      const m=await sb.from("team_members").select("team_id,user_id,role",{count:"exact"}).eq("team_id",activeTeamId).eq("user_id",userId);
+      if(scheduleDenied(m))return "denied";
+      if(!scheduleRows(m))return "unavailable";
+      if(m.data.length!==1||m.data[0].team_id!==activeTeamId||m.data[0].user_id!==userId||m.data[0].role!==role)return "denied";
+      return "ok";
+    };
+    try{
+      let verified=await membership();if(!still())return;
+      if(verified!=="ok"){publish(verified);return;}
+      // Proposed authenticated, consistent snapshot. No direct peer RSVP reads.
+      const r=await sb.rpc("review_team_schedule_snapshot_v1",{_team_id:activeTeamId});
+      if(!still())return;
+      const decoded=decodeScheduleAggregate(r,{team:activeTeamId,user:userId,role});
+      if(!["ok","partial"].includes(decoded.status)){publish(decoded.status);return;}
+      verified=await membership();if(!still())return;
+      if(verified!=="ok"){publish(verified);return;}
+      publish(decoded.status,decoded.events,decoded.rsvpMap);
+    }catch{publish("unavailable");}
+  },[sb,userId,activeTeamId,role,scope,generation]);
+  useEffect(()=>{
+    void loadEvents();
+    const visible=()=>{if(document.visibilityState==="visible")void loadEvents();};
+    window.addEventListener("focus",visible);document.addEventListener("visibilitychange",visible);
+    return()=>{window.removeEventListener("focus",visible);document.removeEventListener("visibilitychange",visible);};
+  },[loadEvents]);
+  const view = snapshot.scope===scope && snapshot.generation===generation ? snapshot : empty;
+  // Check immediately before any legacy schedule action, not after an asynchronous response.
+  const canAct = ()=>mounted.current && current.current.scope===scope && current.current.generation===generation && view.status==="ok" && confirmed.current?.scope===scope && confirmed.current?.generation===generation && confirmed.current?.ticket===serial.current;
+  return {events:view.events,rsvpMap:view.rsvpMap,status:view.status,loadEvents,canAct};
+}
+
 function GroupsHub({ session, onSignOut, initialView }) {
   const [groupsView, setGroupsView] = useState(initialView === "parentview" ? "parentview" : "profile"); // "profile" | "chats" | "parentview"
   const [showParentView, setShowParentView] = useState(false);
@@ -1766,9 +1854,6 @@ function GroupsHub({ session, onSignOut, initialView }) {
     })();
   }, [userId]);
 
-  const [events, setEvents] = useState([]);
-  const [eventsLoaded, setEventsLoaded] = useState(false);
-  const [rsvpMap, setRsvpMap] = useState({}); // eventId -> { yes, no, mine }
   const [showNewEvent, setShowNewEvent] = useState(false);
   const [showBulkEvents, setShowBulkEvents] = useState(false);
   const [bulkEventsText, setBulkEventsText] = useState("");
@@ -1818,38 +1903,15 @@ function GroupsHub({ session, onSignOut, initialView }) {
   useEffect(() => { loadRoster(); }, [loadRoster]);
 
   /* -------- team events + RSVPs (availability / headcount) -------- */
-  const loadEvents = useCallback(async () => {
-    if (!activeTeamId) { setEvents([]); setRsvpMap({}); setEventsLoaded(true); return; }
-    setEventsLoaded(false);
-    const { data: evRows } = await sb.from("team_events").select("*").eq("team_id", activeTeamId).order("start_time");
-    const ids = (evRows || []).map((e) => e.id);
-    const { data: rsvpRows } = ids.length ? await sb.from("event_rsvps").select("event_id, user_id, response").in("event_id", ids) : { data: [] };
-    const map = {};
-    (evRows || []).forEach((e) => { map[e.id] = { yes: 0, no: 0, mine: null }; });
-    (rsvpRows || []).forEach((r) => {
-      if (!map[r.event_id]) return;
-      if (r.response === "yes") map[r.event_id].yes += 1;
-      else map[r.event_id].no += 1;
-      if (r.user_id === userId) map[r.event_id].mine = r.response;
-    });
-    setEvents(evRows || []);
-    setRsvpMap(map);
-    setEventsLoaded(true);
-  }, [activeTeamId, userId]);
+  const {events,rsvpMap,status:scheduleStatus,loadEvents,canAct:canScheduleAct} = useScopedTeamSchedule(sb,userId,activeTeamId,activeTeam?.role);
+  const scheduleFresh = scheduleStatus === "ok";
 
-  useEffect(() => { loadEvents(); }, [loadEvents]);
-
-  useEffect(() => {
-    if (!activeTeamId) return;
-    const channel = sb
-      .channel(`rsvps-${activeTeamId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "event_rsvps" }, () => { loadEvents(); })
-      .subscribe();
-    return () => { sb.removeChannel(channel); };
-  }, [activeTeamId, loadEvents]);
-
+  // REVIEW ONLY: legacy raw event/RSVP subscriptions held pending an authorized
+  // team-scoped invalidation channel with no peer identifiers or response fields.
+  // Manual refresh and confirmed writes continue to invoke loadEvents.
+  // Do not publish until realtime parity/old-client access fence is proven.
   const createEvent = async () => {
-    if (!newEventTitle.trim() || !newEventDate || !newEventTime || !activeTeamId) return;
+    if (!canScheduleAct() || activeTeam?.role !== "coach" || !newEventTitle.trim() || !newEventDate || !newEventTime || !activeTeamId) return;
     setBusy(true);
     try {
       const startTime = new Date(`${newEventDate}T${newEventTime}`).toISOString();
@@ -1866,6 +1928,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const importBulkEvents = async () => {
+    if (!canScheduleAct() || activeTeam?.role !== "coach") return;
     const lines = bulkEventsText.split("\n").map((l) => l.trim()).filter(Boolean);
     if (lines.length === 0) return;
     const validTypes = ["practice", "game", "other"];
@@ -1901,6 +1964,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const deleteEvent = async (eventId) => {
+    if (!canScheduleAct() || activeTeam?.role !== "coach" || !events.some(e=>e.id===eventId)) return;
     setBusy(true);
     try {
       await sb.from("team_events").delete().eq("id", eventId);
@@ -1911,6 +1975,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const setRsvp = async (eventId, response) => {
+    if (!canScheduleAct() || !events.some(e=>e.id===eventId) || !["yes","no"].includes(response)) return;
     try {
       const { error } = await sb.from("event_rsvps").upsert({ event_id: eventId, user_id: userId, response, responded_at: new Date().toISOString() });
       if (error) throw error;
@@ -2718,8 +2783,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
             , React.createElement('div', { className: "field-label", style: { marginBottom: 0 },}, "Upcoming Events" )
             , _optionalChain([activeTeam, 'optionalAccess', _36 => _36.role]) === "coach" && (
               React.createElement('div', { style: { display: "flex", gap: 8 },}
-                , React.createElement('button', { className: "small-btn add" , onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
-                , React.createElement('button', { className: "small-btn add" , onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
+                , React.createElement('button', { className: "small-btn add" , disabled: !scheduleFresh, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
+                , React.createElement('button', { className: "small-btn add" , disabled: !scheduleFresh, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
               )
             )
           )
@@ -2736,7 +2801,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                   , bulkEventsErrors.map((e, i) => React.createElement('div', { key: i,}, e))
                 )
               )
-              , React.createElement('button', { className: "generate-btn", disabled: busy, onClick: importBulkEvents,}, busy ? "Importing…" : "Import Events")
+              , React.createElement('button', { className: "generate-btn", disabled: busy || !scheduleFresh, onClick: importBulkEvents,}, busy ? "Importing…" : "Import Events")
             )
           )
 
@@ -2768,15 +2833,18 @@ function GroupsHub({ session, onSignOut, initialView }) {
                 , React.createElement('label', { className: "field-label",}, "Location (optional)" )
                 , React.createElement('input', { className: "text-input", value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
               )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy, onClick: createEvent,}, busy ? "Creating…" : "Create Event")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !scheduleFresh, onClick: createEvent,}, busy ? "Creating…" : "Create Event")
             )
           )
 
-          , !eventsLoaded && React.createElement('div', { className: "loading-row",}, "Loading events…" )
+          , scheduleStatus !== "ok" && React.createElement('div', { className: "loading-row", role: "status" }, scheduleStatus === "loading" ? "Checking schedule…" : scheduleStatus === "denied" ? "Team access could not be confirmed." : scheduleStatus === "partial" ? "Schedule incomplete. Some events could not be displayed. Refresh before making changes." : upcomingEvents.length ? "Schedule unavailable. Last checked events only." : "Schedule unavailable. Refresh to check again.")
+          , React.createElement('button', { className:"small-btn", onClick:loadEvents }, "Refresh schedule")
+          , scheduleFresh && upcomingEvents.length === 0 && React.createElement('div',{className:"lock-note"},"No upcoming events.")
+          , !scheduleFresh && scheduleStatus!=="partial" && upcomingEvents.length > 0 && React.createElement('div',{className:"lock-note"},"Last confirmed RSVP totals.")
 
           , React.createElement('div', { className: "event-list",}
             , upcomingEvents.map((ev) => {
-              const rsvp = rsvpMap[ev.id] || { yes: 0, no: 0, mine: null };
+              const rsvp = rsvpMap[ev.id] || { yes: null, no: null, mine: null };
               return (
                 React.createElement('div', { key: ev.id, className: "event-row",}
                   , React.createElement('div', { className: "event-row-top",}
@@ -2787,11 +2855,11 @@ function GroupsHub({ session, onSignOut, initialView }) {
                         , ev.location ? ` · ${ev.location}` : ""
                       )
                     )
-                    , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", title: "Delete event" , onClick: () => deleteEvent(ev.id),}, "×")
+                    , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", title: "Delete event", disabled: !scheduleFresh, onClick: () => deleteEvent(ev.id),}, "×")
                   )
                   , React.createElement('div', { className: "event-rsvp-row",}
-                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes, ")")
-                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no, ")")
+                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !scheduleFresh, onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes ?? "—", ")")
+                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !scheduleFresh, onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no ?? "—", ")")
                   )
                 )
               );
