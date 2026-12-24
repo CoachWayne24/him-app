@@ -1,0 +1,75 @@
+-- REVIEW-ONLY SQL TEXT — NOT AN EXECUTABLE MIGRATION. DO NOT RUN.
+-- Scope: proposed S17 own-answer CAS, no actual database changes.
+-- Verified production metadata: event_rsvps.id UUID PK; event_id/user_id
+-- nonnull and unconditional UNIQUE (event_id,user_id); yes/no response and
+-- responded_at not null. team_members unique (team_id,user_id), roles
+-- parent/coach/admin. Existing table has no revision. Actual RLS/effective
+-- grants/history and trusted role/guardian admission are release gates.
+--
+-- Candidate additive revision field ONLY, intentionally nullable here:
+-- keep legacy history untouched until Wayne approves audited initialization.
+-- Never permit old writers to mutate this value or a response outside
+-- the same CAS transaction. Disallow overflow, reuse and delete/reinsert
+-- revision reset; select final tombstone/version design before activation.
+ALTER TABLE public.event_rsvps
+  ADD COLUMN review_own_revision bigint CHECK (review_own_revision > 0);
+-- A separate approved cutover must verify/backfill canonical revisions and
+-- immutable per-event generation, immutable membership ID/authority epoch,
+-- serialize role/revoke/regrant/event/RSVP mutations, fence ALL legacy direct
+-- INSERT/UPDATE/DELETE and definer paths, verify grants, preserve legitimate
+-- functionality and complete counts; no raw fallback and no DDL assumed.
+
+-- ENDPOINT CONTRACTS — specifications only. No CREATE FUNCTION because
+-- verified owner, key storage/signing/rotation and authority not established.
+--
+-- review_team_schedule_rsvp_snapshot_v1(_team_id uuid) -> jsonb
+-- Narrow review-stack projection of later full v9 contract. Do not install
+-- multiple overlapping versions blindly. Actor=auth.uid(); validate verified
+-- parent/coach/admin membership. One consistent snapshot no raw peer IDs.
+-- Exact envelope: version=1,team_id,viewer_id,role,complete,event_count,
+-- events,server_as_of_ms (server clock). Existing native card fields:
+-- id,team_id,title,event_type,start_time,location,yes,no,mine plus
+-- mine_revision (canonical positive decimal bigint string, null iff no own
+-- reply), rsvp_proof (opaque URL-safe payload.MAC), rsvp_proof_expires_at_ms.
+-- Guard duplicates/orphans and complete exact counts; no false zero on partial.
+-- Proof MAC over version, actor, team, event ID/generation, member ID/epoch,
+-- role, base revision, issue and expiry server timestamps. Proposed 120s
+-- TTL. Key held securely by server, not returned/logged or frontend config.
+-- No peer identity, child info, URLs, notes or answer in proof. Auth required
+-- independent of proof. Future full schedule snapshot v9/HQ projection to
+-- consolidate reviewed fields; HQ grants no RSVP proof.
+--
+-- review_set_own_rsvp_state_v3(_team_id uuid, _event_id uuid,
+--   _answer text, _base_revision text, _snapshot_proof text) -> jsonb
+-- 1. Derive actor from auth.uid(), allow only verified member (including admin)
+--    and exact own event/team. Validate yes/no and canonical nullable bigint
+--    base; supported MAC protocol/key, no caller-supplied actor/role/time.
+-- 2. Transaction lock order shared by ALL authority/event/write mutations:
+--    team row -> member identity/epoch -> event identity/generation -> own
+--    response. Validate current trusted role and proof fields AFTER lock.
+--    Use actual server clock after wait, not transaction start; reject expired.
+-- 3. Read exact own current row. Null base means insert-only, unique pair
+--    fences simultaneous first assignment. Existing own row requires exact
+--    base revision even if requested answer matches current. Conflict on
+--    stale matching or different answer, never blind overwrite.
+-- 4. Accepted changed answer writes own response and server timestamp and
+--    increments revision; accepted same-answer deliberate affirmation ALSO
+--    increments revision, leaves response/timestamp/count unchanged. No
+--    revision reuse, no overflow, no arbitrary actor/team/event changes.
+--    Atomically bump server team invalidation version. First committed valid
+--    assignment wins; no global last-tap promise.
+-- 5. Exact response envelope: team_id,viewer_id,role,event_id,base_revision,
+--    requested_answer,outcome ('applied','affirmed','conflict','expired'),
+--    current_answer,current_revision,yes,no. Counts/own current state coherent.
+--    Unauthorized denied. Malformed/lost ACK means unknown; client reloads
+--    authorized CURRENT state, no claim historical action applied, no auto retry.
+--    No persistent pending proof/attempt ledger for repeatable state, no secrets.
+--
+-- Required owner-authorized hosted QA before release: actual Auth identities,
+-- two concurrent first inserts, same-answer stale conflict, old/no request
+-- fenced by deliberate affirmation across restart, lock wait past TTL,
+-- MAC/time/version/actor/team/event tamper, key rotation/revocation, membership
+-- revoke/rejoin/role-generation change and event deletion races, history counts
+-- after leave/rejoin, old client fences, safe rollback stop-write/no raw grants
+-- restore. Calendar nonrepeatable imports keep their own plan/receipt contract.
+-- No SQL execution or production change in this draft.
