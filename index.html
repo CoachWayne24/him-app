@@ -2223,13 +2223,10 @@ function GroupsHub({ session, onSignOut, initialView }) {
       return { id: ids.get(keys[i]), ...r };
     });
     try { await keep(); } catch (e) { return { result: "failed", message: "This device's storage is full, so nothing was added. Free up space and try again." }; }
-    // Right before sending: same account, team and role on screen, and still a coach here.
-    try {
-      const me = await sb.from("team_members").select("team_id, user_id, role").eq("team_id", activeTeamId).eq("user_id", userId);
-      if (left()) return stop;
-      const row = !me.error && Array.isArray(me.data) && me.data.length === 1 ? me.data[0] : null;
-      if (!row || row.team_id !== activeTeamId || row.user_id !== userId || row.role !== "coach") return { result: "failed", message: "Your coach access to this team couldn't be confirmed, so nothing was added." };
-    } catch (e) { return { result: "failed", message: "Your coach access to this team couldn't be checked, so nothing was added. Please try again." }; }
+    // Right before sending: same account, team and role on screen, and really signed in as a coach here.
+    const coach = await confirmCoach(activeTeamId, userId);
+    if (left()) return stop;
+    if (!coach) return { result: "failed", message: coach === null ? "Your coach access to this team couldn't be checked, so nothing was added. Please try again." : "Your coach access to this team couldn't be confirmed, so nothing was added." };
     let failure = null;
     try { failure = (await sb.from("team_events").insert(withIds)).error; } catch (e) { failure = e; }
     if (failure) {
@@ -5958,6 +5955,20 @@ function newRowId() {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
+// true only if this exact account is signed in right now and is a coach of this team.
+// false = the server says no. null = couldn't tell.
+async function confirmCoach(teamId, userId) {
+  try {
+    const me = await sb.from("team_members").select("team_id, user_id, role", { count: "exact" }).eq("team_id", teamId).eq("user_id", userId);
+    if (me.error || !Array.isArray(me.data) || me.count !== me.data.length) return null;
+    const who = await sb.auth.getUser(); // asked last, straight from the server, in case the account changed meanwhile
+    if (who.error || !who.data || !who.data.user) return null;
+    if (who.data.user.id !== userId || me.data.length !== 1) return false;
+    const row = me.data[0];
+    return row.team_id === teamId && row.user_id === userId && row.role === "coach";
+  } catch (e) { return null; }
+}
+
 const DEFAULT_PROGRAM = { week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 };
 
 function App() {
@@ -6542,9 +6553,8 @@ function App() {
       if (new Set(data.map((r) => r.id)).size !== data.length) return null;
       if (!data.every((r) => r.id && r.team_id === teamId && r.status === "pending")) return null;
       // An empty list can also mean this account isn't a coach here any more, so check that too.
-      const me = await sb.from("team_members").select("team_id, user_id, role").eq("team_id", teamId).eq("user_id", gSession.user.id);
-      if (me.error || !Array.isArray(me.data)) return null;
-      return me.data.length === 1 && me.data[0].team_id === teamId && me.data[0].user_id === gSession.user.id && me.data[0].role === "coach" ? data : "not-coach";
+      const coach = await confirmCoach(teamId, gSession.user.id);
+      return coach === null ? null : coach ? data : "not-coach";
     } catch (e42) { return null; }
   };
   // "approved", "denied" or "pending" only if this exact request says so. Otherwise null.
@@ -6560,13 +6570,18 @@ function App() {
     const turn = ++joinRequestsTurn.current;
     setJoinRequestsLoading(true);
     const scope = joinScope(teamId);
-    const rows = await readPendingRequests(teamId);
+    let rows = await readPendingRequests(teamId);
     const unsure = new Set(unsureRequests.current[scope] || []);
     for (const id of [...unsure]) {
       const listed = Array.isArray(rows) && rows.some((r) => r.id === id);
       if (listed) { unsure.delete(id); continue; } // clearly still waiting, so it can be answered again
       const status = await readRequestStatus(id, teamId);
       if (status === "approved" || status === "denied") unsure.delete(id);
+    }
+    // Checking earlier answers takes time, so confirm access once more before showing any names.
+    if (Array.isArray(rows) && (unsureRequests.current[scope] || []).length > 0) {
+      const coach = await confirmCoach(teamId, gSession.user.id);
+      if (!coach) rows = coach === null ? null : "not-coach";
     }
     if (turn !== joinRequestsTurn.current) return;
     unsureRequests.current[scope] = [...unsure];
