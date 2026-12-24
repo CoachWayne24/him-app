@@ -5349,6 +5349,12 @@ function CoachNotesTool({ teamId, teamName, userId }) {
   );
 }
 
+// Exact stored text, or null only when the key truly isn't there. Any other failure throws.
+async function readRaw(key, shared) {
+  try { return (await window.storage.get(key, shared)).value; }
+  catch (e) { if (e && e.code === "HIM_STORAGE_KEY_MISSING") return null; throw e; }
+}
+
 const DEFAULT_PROGRAM = { week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 };
 
 function App() {
@@ -5386,16 +5392,38 @@ function App() {
   const programLoaded = isLoaded("program");
   const playerTabOrderLoaded = isLoaded("playerTabOrder");
   const profileUnreadable = profileLoaded && !isConfirmed("profile");
+  // savedCopies: exactly what storage is known to hold for each piece of the parent snapshot.
+  // A piece has no entry while a save is unfinished or failed, so it can't be shared.
+  const savedCopies = useRef({});
+  const saveTurn = useRef(0);
+  const lastSaveOf = useRef({}); // newest save started for each key; only that one can confirm it
+  const shareTurn = useRef(0);
+  const shareWrites = useRef(Promise.resolve());
+  const [shareCheck, setShareCheck] = useState(0); // re-runs sharing once a save is confirmed
+  const turnShown = saveTurn.current; // which saves this render's data includes
+  const saveAndConfirm = async (key, next, shared) => {
+    const turn = ++saveTurn.current;
+    const copyKey = `${shared ? "shared:" : ""}${key}`;
+    lastSaveOf.current[copyKey] = turn;
+    delete savedCopies.current[copyKey];
+    try {
+      const raw = next === null ? null : JSON.stringify(next);
+      if (raw === null) await window.storage.delete(key, shared);
+      else await window.storage.set(key, raw, shared);
+      const now = await readRaw(key, shared);
+      if (now !== raw || turn !== lastSaveOf.current[copyKey]) return false;
+      savedCopies.current[copyKey] = raw;
+      setShareCheck((n) => n + 1);
+      return true;
+    } catch (e) { return false; }
+  };
   // Every per-player save goes through here. Nothing is saved until that group is confirmed
   // for this player. A save that finishes after switching still goes to its own player only.
+  // Returns true only when storage really holds the new data.
   const savePlayerData = async (group, base, next, setState) => {
     if (!isConfirmed(group)) { alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return false; }
     if (playerScope.gen === playerLoadGen.current) setState(next);
-    try {
-      if (next === null) await window.storage.delete(pKey(base));
-      else await window.storage.set(pKey(base), JSON.stringify(next));
-    } catch (e) {}
-    return true;
+    return saveAndConfirm(pKey(base), next);
   };
   const [mySubmissionIds, setMySubmissionIds] = useState([]);
   const [videoSubmissions, setVideoSubmissions] = useState([]);
@@ -6178,15 +6206,19 @@ function App() {
     const orNull = (check) => (v) => v === null || check(v);
     // Only a key that truly isn't there counts as "nothing saved yet".
     const read = async (key, isValid, empty, shared) => {
+      const copyKey = `${shared ? "shared:" : ""}${key}`;
       try {
-        const value = JSON.parse((await window.storage.get(key, shared)).value);
-        return isValid(value) ? { value, found: true } : { value: empty, bad: true };
-      } catch (e) { return { value: empty, bad: !(e && e.code === "HIM_STORAGE_KEY_MISSING") }; }
+        const raw = await readRaw(key, shared);
+        if (raw === null) return { value: empty, copyKey, raw };
+        const value = JSON.parse(raw);
+        return isValid(value) ? { value, found: true, copyKey, raw } : { value: empty, copyKey, bad: true };
+      } catch (e) { return { value: empty, copyKey, bad: true }; }
     };
     const load = async (group, reads, apply) => {
       const results = await Promise.all(reads);
       if (!live()) return;
       apply(...results);
+      results.forEach((r) => { if (r.bad) delete savedCopies.current[r.copyKey]; else savedCopies.current[r.copyKey] = r.raw; });
       const bad = results.some((r) => r.bad);
       setPlayerScope((prev) => (prev.gen === gen ? { ...prev, ready: { ...prev.ready, [group]: true }, bad: { ...prev.bad, [group]: bad } } : prev));
     };
@@ -6230,6 +6262,7 @@ function App() {
     for (const k of keysToDelete) {
       try { await window.storage.delete(k); } catch (e69) {}
     }
+    setShareCheck((n) => n + 1);
   };
 
   const addProfile = async () => {
@@ -6403,12 +6436,15 @@ function App() {
       }
     }
   };
+  const latestProfile = useRef(profile);
+  latestProfile.current = profile;
   const [photoUploading, setPhotoUploading] = useState(false);
   const [photoUploadError, setPhotoUploadError] = useState("");
   const handlePhotoFile = (file) => {
     if (!file) return;
     setPhotoUploadError("");
     setPhotoUploading(true);
+    const startedGen = playerLoadGen.current;
     const reader = new FileReader();
     reader.onload = () => {
       const img = new Image();
@@ -6426,7 +6462,12 @@ function App() {
           setPhotoUploading(false);
           return;
         }
-        persistProfile({ ...profile, photoUrl: resized });
+        if (startedGen !== playerLoadGen.current) {
+          setPhotoUploadError("You switched players, so that photo wasn't saved. Please choose it again.");
+          setPhotoUploading(false);
+          return;
+        }
+        persistProfile({ ...latestProfile.current, photoUrl: resized }); // keeps edits made while the photo loaded
         setPhotoUploading(false);
       };
       img.onerror = () => { setPhotoUploadError("Couldn't read that image — try a different file."); setPhotoUploading(false); };
@@ -6438,7 +6479,7 @@ function App() {
   const persistMySubmissionIds = (next) => savePlayerData("submissions", "my-submission-ids", next, setMySubmissionIds);
   const persistVideoSubmissions = async (next) => {
     setVideoSubmissions(next);
-    try { await window.storage.set("video-submissions", JSON.stringify(next), true); } catch (e86) {}
+    return saveAndConfirm("video-submissions", next, true);
   };
   const submitVideoForReview = async () => {
     if (videoMode === "link" && !submitForm.videoUrl.trim()) { setError("Paste a video link first."); return; }
@@ -6555,6 +6596,7 @@ function App() {
   const isElite = EVERYTHING_FREE || previewTier === "elite" || isAdmin;
 
   useEffect(() => {
+    const turn = ++shareTurn.current; // an older snapshot stops as soon as a newer one starts
     if (!profile.parentCode || !profile.name) return;
     // Share only when every part is confirmed to belong to this player.
     if (!["profile", "log", "goal", "submissions"].every(isConfirmed)) return;
@@ -6572,31 +6614,54 @@ function App() {
       currentGoal: personalGoal ? personalGoal.text : null,
       recentSessions, myVideos, updatedAt: new Date().toISOString(),
     };
+    const gen = playerScope.gen;
+    const current = () => turn === shareTurn.current && gen === playerLoadGen.current && turnShown === saveTurn.current;
+    const parts = [[pKey("player-profile")], [pKey("completion-log")], [pKey("personal-goal")], [pKey("goal-history")], [pKey("my-submission-ids")], ["video-submissions", true]];
+    const sameCode = (code) => String(code || "").trim().toUpperCase() === profile.parentCode.trim().toUpperCase();
+    // Safe to share only if storage holds exactly what this snapshot was built from, and no other
+    // player on this device has this parent code. If either can't be checked, don't share.
+    const verified = async () => {
+      if (!current()) return false;
+      try {
+        for (const [key, shared] of parts) {
+          const copyKey = `${shared ? "shared:" : ""}${key}`;
+          if (!(copyKey in savedCopies.current) || (await readRaw(key, shared)) !== savedCopies.current[copyKey]) return false;
+        }
+        const list = await readRaw("device-profiles");
+        const ids = new Set([...deviceProfiles, ...(list === null ? [] : JSON.parse(list).profiles)].map((p) => p.id));
+        for (const id of ids) {
+          if (id === activeProfileId) continue;
+          const raw = await readRaw(id === "default" ? "player-profile" : `player-profile:${id}`);
+          if (raw === null) continue;
+          const other = JSON.parse(raw);
+          if (!other || typeof other !== "object" || Array.isArray(other) || sameCode(other.parentCode)) return false;
+        }
+      } catch (e) { return false; }
+      return current();
+    };
+    // Writes go one at a time, each checked again at the last moment.
+    const share = async (write) => {
+      if (!(await verified())) return;
+      const step = shareWrites.current.then(async () => { if (current()) await write(); }).catch(() => {});
+      shareWrites.current = step;
+      await step;
+    };
     (async () => {
-      // An older bug could save two players on this device under one parent code. Sharing either
-      // would replace the other in their parent's view, so hold both until that is repaired.
-      for (const other of deviceProfiles) {
-        if (other.id === activeProfileId) continue;
-        try {
-          const saved = JSON.parse((await window.storage.get(other.id === "default" ? "player-profile" : `player-profile:${other.id}`)).value);
-          if (saved && saved.parentCode === profile.parentCode) return;
-        } catch (e) {}
-      }
-      try { await window.storage.set(`parent-share:${profile.parentCode}`, JSON.stringify(snapshot), true); } catch (e93) {}
+      await share(() => window.storage.set(`parent-share:${profile.parentCode}`, JSON.stringify(snapshot), true));
       const allEmails = [profile.parentEmail, ...(profile.additionalParentEmails || [])]
         .filter((e) => e && e.trim())
         .map((e) => e.trim().toLowerCase());
       for (const email of [...new Set(allEmails)]) {
         const emailKey = `parent-share-email:${email}`;
-        try {
+        await share(async () => {
           const existing = await window.storage.get(emailKey, true);
           const list = existing && existing.value ? JSON.parse(existing.value) : [];
           const next = [snapshot, ...list.filter((p) => p.code !== profile.parentCode)];
-          await window.storage.set(emailKey, JSON.stringify(next), true);
-        } catch (e94) {}
+          if (current()) await window.storage.set(emailKey, JSON.stringify(next), true);
+        });
       }
     })();
-  }, [profile, completionLog, goalHistory, personalGoal, mySubmissionIds, videoSubmissions, playerScope]);
+  }, [profile, completionLog, goalHistory, personalGoal, mySubmissionIds, videoSubmissions, playerScope, shareCheck]);
 
   const lookupParentCode = async () => {
     if (!parentCodeInput.trim()) { setParentLookupError("Enter a code first."); return; }
