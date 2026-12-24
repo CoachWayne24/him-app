@@ -1761,6 +1761,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
   const [events, setEvents] = useState([]);
   const [scheduleRead, setScheduleRead] = useState({ scope: null, status: "loading" }); // "loading" | "ok" | "partial" | "error" | "denied"
+  const scheduleShown = useRef(0); // the visit the events on screen belong to
   const scheduleTurn = useRef(0); // only the newest read may show its result
   const [rsvpSave, setRsvpSave] = useState({}); // account + event -> { saving, note }
   const [deletingEventId, setDeletingEventId] = useState(null); // asking before a delete
@@ -1818,11 +1819,20 @@ function GroupsHub({ session, onSignOut, initialView }) {
   /* -------- team events + RSVPs (availability / headcount) -------- */
   // Everything on screen belongs to one account, team and role. If any of them changes, start over.
   const scheduleScope = activeTeam ? JSON.stringify([userId, activeTeamId, activeTeam.role]) : null;
+  const scheduleVisit = useRef({ scope: null, n: 0 }); // a new number every time any of them changes, even A to B to A
+  if (scheduleVisit.current.scope !== scheduleScope) scheduleVisit.current = { scope: scheduleScope, n: scheduleVisit.current.n + 1 };
+  const visit = scheduleVisit.current.n;
   const loadEvents = useCallback(async () => {
+    if (visit !== scheduleVisit.current.n) return; // an old copy of this function, from an earlier visit
     const turn = ++scheduleTurn.current;
     const teamId = activeTeamId, scope = scheduleScope;
-    if (!scope) { setEvents([]); setRsvpMap({}); setScheduleRead({ scope: null, status: "loading" }); return; }
-    setScheduleRead((prev) => (prev.scope === scope ? prev : { scope, status: "loading" }));
+    if (scheduleShown.current !== visit) {
+      // First read of this visit. Nothing from the last account, team or role stays, however the read goes.
+      scheduleShown.current = visit;
+      setEvents([]); setRsvpMap({}); setRsvpSave({}); setDeletingEventId(null); setDeleteNote("");
+      setScheduleRead({ scope, visit, status: "loading" });
+    }
+    if (!scope) { setEvents([]); setRsvpMap({}); setScheduleRead({ scope: null, visit, status: "loading" }); return; }
     const refused = (r) => r.status === 401 || r.status === 403 || (!!r.error && ["42501", "PGRST301", "PGRST302"].includes(r.error.code));
     // The server can cut a long list short without an error, so compare with its own count.
     const complete = (r) => !r.error && Array.isArray(r.data) && r.count === r.data.length;
@@ -1855,8 +1865,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
     if (turn !== scheduleTurn.current) return;
     if (status === "denied") { setEvents([]); setRsvpMap({}); }
     else if (evRows) { setEvents(evRows); setRsvpMap(map); }
-    setScheduleRead({ scope, status });
-  }, [scheduleScope]);
+    setScheduleRead({ scope, visit, status });
+  }, [scheduleScope, visit]);
   // Saves finish later, maybe after a switch. They always refresh whatever is on screen by then.
   const latestLoadEvents = useRef(loadEvents);
   latestLoadEvents.current = loadEvents;
@@ -1997,7 +2007,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const setRsvp = async (eventId, response) => {
     if (rsvpBusy.current.has(eventId) || scheduleHere !== "ok") return;
     rsvpBusy.current.add(eventId);
-    const note = (v) => setRsvpSave((prev) => ({ ...prev, [`${userId}:${eventId}`]: v }));
+    const note = (v) => visit === scheduleVisit.current.n && setRsvpSave((prev) => ({ ...prev, [`${userId}:${eventId}`]: v }));
     note({ saving: true });
     try { await sb.from("event_rsvps").upsert({ event_id: eventId, user_id: userId, response, responded_at: new Date().toISOString() }, { onConflict: "event_id,user_id" }); } catch (e) {}
     let stored;
@@ -2010,7 +2020,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
     await latestLoadEvents.current();
   };
 
-  const scheduleHere = scheduleScope && scheduleRead.scope === scheduleScope ? scheduleRead.status : "loading";
+  const scheduleHere = scheduleScope && scheduleRead.scope === scheduleScope && scheduleRead.visit === visit ? scheduleRead.status : "loading";
   const upcomingEvents = (scheduleHere === "loading" || scheduleHere === "denied" ? [] : events).filter((e) => e.team_id === activeTeamId && new Date(e.start_time) >= new Date(Date.now() - 3 * 60 * 60 * 1000));
 
   const [urgentBanner, setUrgentBanner] = useState(null);
