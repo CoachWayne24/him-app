@@ -1708,27 +1708,91 @@ const scheduleRows = r => !!r && !r.error && Array.isArray(r.data) && Number.isS
 const scheduleRoles = ["parent","coach","admin"];
 const exactFields=(value,fields)=>!!value&&typeof value==="object"&&!Array.isArray(value)&&
   Object.keys(value).length===fields.length&&fields.every(k=>Object.hasOwn(value,k));
+const ownRsvpRevision=v=>v===null||typeof v==="string"&&/^[1-9]\d{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n;
+// S17 review-only state-only own RSVP. Snapshot proof is ephemeral, server verifies MAC/expiry after lock.
+// There is intentionally no local marker, receipt ledger, background retry or send from offline.
+const proofSyntax=v=>typeof v==="string"&&v.length<=2048&&/^[-_a-zA-Z0-9]+\.[-_a-zA-Z0-9]+$/.test(v);
+const validProofExpiry=(proof,expires,asOf)=>proofSyntax(proof)&&Number.isSafeInteger(expires)&&Number.isSafeInteger(asOf)&&expires>asOf&&expires-asOf<=120000;
+function decodeStateRsvpWrite(r,a){
+ if(scheduleDenied(r))return "denied";
+ const d=r?.data;
+ if(r?.error||!exactFields(d,["team_id","viewer_id","role","event_id","base_revision","requested_answer","outcome","current_answer","current_revision","yes","no"])||d.team_id!==a.team||d.event_id!==a.event||d.viewer_id!==a.user||d.role!==a.role||d.base_revision!==a.base||d.requested_answer!==a.answer||![null,"yes","no"].includes(d.current_answer)||!ownRsvpRevision(d.current_revision)||(d.current_answer===null)!==(d.current_revision===null)||!Number.isSafeInteger(d.yes)||d.yes<0||!Number.isSafeInteger(d.no)||d.no<0||!Number.isSafeInteger(d.yes+d.no)||(d.current_answer==="yes"&&d.yes===0)||(d.current_answer==="no"&&d.no===0))return "unknown";
+ if(d.outcome==="applied"||d.outcome==="affirmed"){
+  const wanted=String(a.base===null?1n:BigInt(a.base)+1n);
+  if(d.current_answer!==a.answer||d.current_revision!==wanted)return "unknown";
+  if(d.outcome==="affirmed"&&a.before!==a.answer||d.outcome==="applied"&&a.before===a.answer)return "unknown";
+  return d.outcome;
+ }
+ if(d.outcome==="conflict"&&d.current_revision!==a.base||d.outcome==="expired")return d.outcome;
+ return "unknown";
+}
+function useStateOnlyRsvp(sb,user,team,role,schedule){
+ const owner=useRef(null),mounted=useRef(false),active=useRef(null),[,render]=useState(0);
+ useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;};},[]);
+ const key=user&&team&&scheduleRoles.includes(role)?JSON.stringify([user,team,role]):null;
+ if(!owner.current||owner.current.key!==key)owner.current={key,records:new Map()};
+ const s=owner.current;active.current={key,s,schedule};
+ const current=()=>mounted.current&&owner.current===s&&key!==null;
+ const update=()=>{if(current())render(v=>v+1);};
+ const fresh=()=>current()&&active.current.schedule.canAct();
+ useEffect(()=>{if(schedule.status==="denied"&&current()){s.records.clear();update();}},[key,schedule.status]);
+ const blocks=event=>["sending","checking"].includes(s.records.get(event)?.state);
+ const send=async(event,answer)=>{
+  if(!fresh()||blocks(event)||!["yes","no"].includes(answer))return;
+  const view=active.current.schedule,row=view.rsvpMap[event];
+  if(!view.events.some(e=>e.id===event&&e.team_id===team)||!row||!ownRsvpRevision(row.mine_revision)||(row.mine===null)!==(row.mine_revision===null))return;
+  // Client monotonic time is an optional UX guard; server authenticates the proof and its own expiry.
+  if(!validProofExpiry(row.rsvp_proof,row.rsvp_proof_expires_at_ms,view.serverAsOf)||!Number.isFinite(view.receivedAt)||performance.now()-view.receivedAt>=row.rsvp_proof_expires_at_ms-view.serverAsOf){
+   s.records.set(event,{state:"checking",notice:"Schedule needs refreshing. Checking current answer…"});update();
+   await active.current.schedule.loadEvents();
+   if(current()){s.records.set(event,{state:"unknown",notice:"Schedule refreshed. Review your current answer and tap again."});update();}
+   return;
+  }
+  // Every deliberate tap is CAS, including reaffirming the current answer. No optimistic count or same-answer bypass.
+  const a={event,team,user,role,base:row.mine_revision,before:row.mine,answer,state:"sending",notice:"Saving response…"};
+  s.records.set(event,a);update();
+  let r;try{r=await sb.rpc("review_set_own_rsvp_state_v3",{_team_id:team,_event_id:event,_answer:answer,_base_revision:a.base,_snapshot_proof:row.rsvp_proof});}catch{r=null;}
+  if(!current()||s.records.get(event)!==a)return;
+  const result=decodeStateRsvpWrite(r,a);
+  a.state="checking";a.notice=result==="applied"||result==="affirmed"?"Response confirmed. Refreshing current answer…":result==="conflict"?"The answer changed. Checking current state…":result==="expired"?"Schedule snapshot expired. Checking current state…":result==="denied"?"Team access unconfirmed.":"Save not confirmed. Checking current answer…";update();
+  // Only latest scoped snapshot drives UI, even if exact historical response arrived.
+  await active.current.schedule.loadEvents();
+  if(!current()||s.records.get(event)!==a)return;
+  if(result==="applied"||result==="affirmed"){a.state="settled";a.notice="Response save confirmed.";}
+  else{a.state="unknown";a.notice=result==="conflict"?"Answer changed. Review the current answer and tap again.":result==="expired"?"Schedule refreshed. Review the current answer and tap again.":result==="denied"?"Team access unconfirmed.":"Earlier save not confirmed. Review the current answer and tap again.";}
+  update();
+ };
+ const check=async event=>{
+  if(!fresh()||blocks(event))return;
+  const a={state:"checking",notice:"Checking current answer…"};s.records.set(event,a);update();
+  await active.current.schedule.loadEvents();
+  if(current()&&s.records.get(event)===a){a.state="unknown";a.notice="Earlier save not confirmed. Review the current answer and tap again.";update();}
+ };
+ return{send,check,blocks,record:event=>current()?s.records.get(event):null};
+}
+
 function decodeScheduleAggregate(r,scope){
   const denied=()=>({status:"denied"}), bad=()=>({status:"unavailable"});
   if(scheduleDenied(r))return denied();
-  if(!r||r.error||!exactFields(r.data,["version","team_id","viewer_id","role","complete","event_count","events"]))return bad();
+  if(!r||r.error||!exactFields(r.data,["version","team_id","viewer_id","role","complete","event_count","events","server_as_of_ms"]))return bad();
   const d=r.data;
   if(d.team_id!==scope.team||d.viewer_id!==scope.user||d.role!==scope.role)return denied();
-  if(d.version!==1||d.complete!==true||!Array.isArray(d.events)||!Number.isSafeInteger(d.event_count)||d.event_count!==d.events.length)return bad();
+  if(d.version!==1||!Number.isSafeInteger(d.server_as_of_ms)||d.server_as_of_ms<0||d.complete!==true||!Array.isArray(d.events)||!Number.isSafeInteger(d.event_count)||d.event_count!==d.events.length)return bad();
   const ids=new Set(),events=[],rsvpMap=Object.create(null);
   for(const e of d.events){
-    if(!exactFields(e,["id","team_id","title","event_type","start_time","location","yes","no","mine"]))return bad();
+    if(!exactFields(e,["id","team_id","title","event_type","start_time","location","yes","no","mine","mine_revision","rsvp_proof","rsvp_proof_expires_at_ms"]))return bad();
     if(e.team_id!==scope.team)return denied();
     if(typeof e.id!=="string"||!e.id||ids.has(e.id)||typeof e.title!=="string"||!e.title.trim()||
       !["practice","game","other"].includes(e.event_type)||typeof e.start_time!=="string"||!Number.isFinite(Date.parse(e.start_time))||
       !(e.location===null||typeof e.location==="string")||!Number.isSafeInteger(e.yes)||e.yes<0||
       !Number.isSafeInteger(e.no)||e.no<0||!Number.isSafeInteger(e.yes+e.no)||
       ![null,"yes","no"].includes(e.mine)||(e.mine==="yes"&&e.yes===0)||(e.mine==="no"&&e.no===0))return bad();
+    if(!ownRsvpRevision(e.mine_revision)||(e.mine===null)!==(e.mine_revision===null)||!validProofExpiry(e.rsvp_proof,e.rsvp_proof_expires_at_ms,d.server_as_of_ms))return bad();
     ids.add(e.id);
     events.push({id:e.id,team_id:e.team_id,title:e.title,event_type:e.event_type,start_time:e.start_time,location:e.location});
-    rsvpMap[e.id]={yes:e.yes,no:e.no,mine:e.mine};
+    rsvpMap[e.id]={yes:e.yes,no:e.no,mine:e.mine,mine_revision:e.mine_revision,rsvp_proof:e.rsvp_proof,rsvp_proof_expires_at_ms:e.rsvp_proof_expires_at_ms};
   }
-  return {status:"ok",events,rsvpMap};
+  return {status:"ok",events,rsvpMap,serverAsOf:d.server_as_of_ms};
 }
 
 function useScopedTeamSchedule(sb, userId, activeTeamId, role) {
@@ -1745,11 +1809,11 @@ function useScopedTeamSchedule(sb, userId, activeTeamId, role) {
     const ticket = ++serial.current;
     confirmed.current = null;
     const still = ()=>mounted.current && serial.current===ticket && current.current.scope===scope && current.current.generation===generation;
-    const publish = (status,events=[],rsvpMap={})=>{
+    const publish = (status,events=[],rsvpMap={},serverAsOf=null)=>{
       if(!still())return;
       confirmed.current = status==="ok" ? {scope,generation,ticket} : null;
       setSnapshot(prev => (status==="loading"||status==="unavailable") && prev.scope===scope && prev.generation===generation
-        ? {...prev,status} : {status,scope,generation,events,rsvpMap});
+        ? {...prev,status} : {status,scope,generation,events,rsvpMap,serverAsOf,receivedAt:performance.now()});
     };
     if(!scope){publish("denied");return;}
     publish("loading");
@@ -1764,20 +1828,20 @@ function useScopedTeamSchedule(sb, userId, activeTeamId, role) {
       let verified=await membership();if(!still())return;
       if(verified!=="ok"){publish(verified);return;}
       // Proposed authenticated, consistent snapshot. No direct peer RSVP reads.
-      const r=await sb.rpc("review_team_schedule_snapshot_v1",{_team_id:activeTeamId});
+      const r=await sb.rpc("review_team_schedule_rsvp_snapshot_v1",{_team_id:activeTeamId});
       if(!still())return;
       const decoded=decodeScheduleAggregate(r,{team:activeTeamId,user:userId,role});
       if(decoded.status!=="ok"){publish(decoded.status);return;}
       verified=await membership();if(!still())return;
       if(verified!=="ok"){publish(verified);return;}
-      publish("ok",decoded.events,decoded.rsvpMap);
+      publish("ok",decoded.events,decoded.rsvpMap,decoded.serverAsOf);
     }catch{publish("unavailable");}
   },[sb,userId,activeTeamId,role,scope,generation]);
   useEffect(()=>{void loadEvents();},[loadEvents]);
   const view = snapshot.scope===scope && snapshot.generation===generation ? snapshot : empty;
   // Check immediately before any legacy schedule action, not after an asynchronous response.
   const canAct = ()=>mounted.current && current.current.scope===scope && current.current.generation===generation && view.status==="ok" && confirmed.current?.scope===scope && confirmed.current?.generation===generation && confirmed.current?.ticket===serial.current;
-  return {events:view.events,rsvpMap:view.rsvpMap,status:view.status,loadEvents,canAct,readStamp:view.status==="ok"?confirmed.current?.ticket:null};
+  return {events:view.events,rsvpMap:view.rsvpMap,serverAsOf:view.serverAsOf??null,receivedAt:view.receivedAt??null,status:view.status,loadEvents,canAct,readStamp:view.status==="ok"?confirmed.current?.ticket:null};
 }
 
 function himImportPreview(ics, team, existing) {
@@ -2156,6 +2220,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   /* -------- team events + RSVPs (availability / headcount) -------- */
   const scopedSchedule=useScopedTeamSchedule(sb,userId,activeTeamId,activeTeam?.role);
   const {events,rsvpMap,status:scheduleStatus,loadEvents,canAct:canScheduleAct}=scopedSchedule;
+  const ownRsvp=useStateOnlyRsvp(sb,userId,activeTeamId,activeTeam?.role,scopedSchedule);
   const calendarUpload=useNativeCalendarUpload(sb,userId,activeTeamId,activeTeam?.role,scopedSchedule);
   const scheduleFresh = scheduleStatus === "ok";
 
@@ -2227,16 +2292,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
     } finally { setBusy(false); }
   };
 
-  const setRsvp = async (eventId, response) => {
-    if (!canScheduleAct() || !events.some(e=>e.id===eventId) || !["yes","no"].includes(response)) return;
-    try {
-      const { error } = await sb.from("event_rsvps").upsert({ event_id: eventId, user_id: userId, response, responded_at: new Date().toISOString() });
-      if (error) throw error;
-      await loadEvents();
-    } catch (ex) {
-      alert(ex.message || "Could not save your RSVP.");
-    }
-  };
+  const setRsvp=ownRsvp.send;
 
   const upcomingEvents = events.filter((e) => new Date(e.start_time) >= new Date(Date.now() - 3 * 60 * 60 * 1000));
 
@@ -3129,9 +3185,11 @@ function GroupsHub({ session, onSignOut, initialView }) {
                     , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", title: "Delete event", disabled: busy || !scheduleFresh || calendarUpload.pending, onClick: () => deleteEvent(ev.id),}, "×")
                   )
                   , React.createElement('div', { className: "event-rsvp-row",}
-                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !scheduleFresh, onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes ?? "—", ")")
-                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !scheduleFresh, onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no ?? "—", ")")
+                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !scheduleFresh || ownRsvp.blocks(ev.id), onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes ?? "—", ")")
+                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !scheduleFresh || ownRsvp.blocks(ev.id), onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no ?? "—", ")")
                   )
+                  , ownRsvp.record(ev.id)?.notice && React.createElement('div',{className:"lock-note",role:"status"},ownRsvp.record(ev.id).notice)
+                  , ownRsvp.record(ev.id)?.state==="unknown" && React.createElement('button',{className:"small-btn",disabled:!scheduleFresh,onClick:()=>ownRsvp.check(ev.id)},"Check response")
                 )
               );
             })
