@@ -1,0 +1,109 @@
+-- REVIEW-ONLY SQL TEXT; NO SQL EXECUTION OR DATABASE/SCHEMA CHANGE AUTHORIZED.
+-- Proposed sidecar shape, NOT a complete migration. Do not apply it.
+-- Before exact DDL/RPC implementation, prove actual catalog/grants, immutable
+-- native identity and membership authority, safe event/team FK ownership and
+-- deletion policy, role/user access and clock behavior, historical handling,
+-- and a same-team writer fence for all competing manual and calendar writes.
+-- No real rows or data examined.
+--
+-- Production team_events fields observed: id UUID PK, team_id, title,
+-- event_type, start_time, location, notes, created_by, created_at; no UID/end.
+-- event_rsvps FK event_id. Preserve IDs and replies; no copied QA data.
+-- team_members authority currently unverified.
+--
+-- Proposed private normalized UID-to-native event association; separate from
+-- public calendar subscription and only actual coach-approved imports.
+-- UID case-sensitive. RESTRICT deletion until history semantics approved.
+-- Do not store/expose raw .ics, descriptions, feeds, attachments or URLs.
+CREATE TABLE public.review_calendar_event_origin (
+  team_id uuid NOT NULL REFERENCES public.teams(id) ON DELETE RESTRICT,
+  calendar_uid text NOT NULL CHECK
+    (char_length(calendar_uid) BETWEEN 1 AND 512),
+  event_id uuid NOT NULL UNIQUE REFERENCES public.team_events(id) ON DELETE RESTRICT,
+  original_start timestamptz NOT NULL,
+  original_end timestamptz NULL,
+  created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+  PRIMARY KEY (team_id, calendar_uid),
+  CHECK (original_end IS NULL OR original_end > original_start)
+);
+-- FK above proves event exists, NOT that event belongs to team; verify
+-- native team-event composite identity and implement equivalent same-team
+-- FK/constraint + immutable identity before activation.
+ALTER TABLE public.review_calendar_event_origin ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.review_calendar_event_origin FROM PUBLIC, anon, authenticated;
+
+-- Proposed exact private plan and receipt envelopes. Future implementation
+-- must reject stale/expired membership proof/plan. Opaque UUIDs are non-reused
+-- server-generated IDs; verify key storage/privileges and use trusted epoch
+-- from separately reviewed server-owned membership authority. No auto backfill.
+CREATE TABLE public.review_calendar_import_plan (
+  plan_token uuid PRIMARY KEY,
+  team_id uuid NOT NULL REFERENCES public.teams(id) ON DELETE RESTRICT,
+  actor_id uuid NOT NULL,
+  membership_id uuid NOT NULL,
+  authority_epoch uuid NOT NULL,
+  created_at timestamptz NOT NULL,
+  expires_at timestamptz NOT NULL CHECK (expires_at > created_at),
+  sanitized_rows jsonb NOT NULL CHECK (jsonb_typeof(sanitized_rows) = 'array'),
+  consumed boolean NOT NULL DEFAULT false
+);
+ALTER TABLE public.review_calendar_import_plan ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.review_calendar_import_plan FROM PUBLIC, anon, authenticated;
+
+CREATE TABLE public.review_calendar_import_receipt (
+  attempt_id uuid PRIMARY KEY,
+  plan_token uuid NOT NULL UNIQUE REFERENCES public.review_calendar_import_plan(plan_token) ON DELETE RESTRICT,
+  team_id uuid NOT NULL REFERENCES public.teams(id) ON DELETE RESTRICT,
+  actor_id uuid NOT NULL,
+  membership_id uuid NOT NULL,
+  authority_epoch uuid NOT NULL,
+  outcome text NOT NULL CHECK (outcome IN ('applied','rejected')),
+  sanitized_result jsonb NOT NULL CHECK (jsonb_typeof(sanitized_result) = 'array'),
+  recorded_at timestamptz NOT NULL
+);
+ALTER TABLE public.review_calendar_import_receipt ENABLE ROW LEVEL SECURITY;
+REVOKE ALL ON public.review_calendar_import_receipt FROM PUBLIC, anon, authenticated;
+
+-- FUNCTIONS ARE SPECIFICATION ONLY, intentionally no callable SQL:
+--
+-- review_calendar_import_plan_v1(_team_id uuid, _rows jsonb) returns jsonb
+-- * actor=auth.uid(); verified coach membership and current trusted epoch.
+-- * At most 100 proposals, exact seven keys:
+--   row,uid,title,start_time,calendar_end,location,event_type='other'.
+--   Reject extra fields, invalid canonical dates/UID/title or length, duplicate
+--   row/UID, hostile requests. No supplied identity.
+-- * Classify duplicate/changed exact UID, possible normalized title+UTC start
+--   with old/current/missing/ambiguous courts, repeated batch and older native
+--   manual events (same-team lock and complete reads). Never auto update/delete.
+--   Possible stays held. Existing RSVP and court links intact.
+-- * Return team_id/viewer_id/role/plan_token/rows (echo all sanitized fields
+--   plus status). Token only for ready entries; binds exact scope, immutable
+--   rows, authority epoch, current event set, expiry. No event inserts here.
+--
+-- review_confirm_calendar_import_v1(_team_id uuid,_plan_token uuid,
+--                                   _attempt_id uuid) returns jsonb
+-- * Derive actor, recheck bound current Coach authority under transaction lock,
+--   strict payload/expiry and plan-token consumption.
+-- * Same teams.id serialization lock shared by ALL manual/calendar writers.
+--   Reclassify current native rows/UID/court history under lock; reject whole
+--   batch if any match changed; exact rejected receipt, no partial inserts.
+-- * Generate native event IDs/timestamps server-side; title, Other, UTC start,
+--   location and created_by=auth.uid. Add only verified new rows plus UID
+--   origin and receipt atomically. No raw feed/notes/child data.
+-- * Same attempt+actor+plan returns committed exact prior receipt; foreign
+--   replay denied. Consumed plan cannot be re-confirmed.
+-- * Return team_id/viewer_id/role/attempt_id/outcome/events. Applied events
+--   contain row,uid,event_id,team_id,created_by,title,start_time,calendar_end,
+--   location,event_type='other'. Rejected events=[].
+--
+-- review_calendar_import_receipt_v1(_team_id uuid,_attempt_id uuid)
+-- * Recheck current trusted coach membership and exact actor/team scope;
+--   no other actor history; exact receipt or null (unknown, never known failed);
+--   read only, never resend.
+--
+-- Separate owner-approved gates: same-team identity constraint, role/epoch,
+-- function implementation/execute grants/least privilege; authenticated
+-- coach/parent/admin/outsider checks, fenced direct writers, two concurrent
+-- manual/import/UID/retry sessions, stale/revoked plan and delayed receipt,
+-- retention and payload budgets, iPhone Files and reconnect.
+-- No production deployment or cost.
