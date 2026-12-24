@@ -2427,7 +2427,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
         , (() => {
           let hook, sub;
           if (!myKidsLoaded) { hook = "Checking In"; sub = "Loading your player's progress…"; }
-          else if (myKids.length === 0) { hook = "Not Linked Yet"; sub = `Ask your player to add ${session.user.email} as their Parent/Guardian Email under Edit Profile — they'll show up here right away.`; }
+          else if (myKids.length === 0) { hook = "Not Linked Yet"; sub = `Ask your player to add ${session.user.email} as their Parent/Guardian Email on this device, under Linked Accounts in the player's menu.`; }
           else if (myKids.length > 1) { hook = "Your Players"; sub = `${myKids.length} linked. Here's how each of them is doing.`; }
           else {
             const kid = myKids[0];
@@ -2446,7 +2446,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
         , React.createElement('div', { className: "card",}
           , !myKidsLoaded && React.createElement('div', { className: "loading-row",}, "Checking for linked players…"   )
           , myKidsLoaded && myKids.length === 0 && (
-            React.createElement('div', { className: "lock-note", style: { marginBottom: 12 },}, "Once they've done that, this page updates automatically — nothing else to set up."               )
+            React.createElement('div', { className: "lock-note", style: { marginBottom: 12 },}, "Then come back to this page on this same device. It doesn't connect separate phones yet."               )
           )
           , myKids.map((kid) => (
             React.createElement('div', { key: kid.code, className: "card", style: { marginBottom: 14 },}
@@ -3118,7 +3118,7 @@ function OnboardingFlow({ session, myTeams, coachCheckDone, onComplete }) {
         , step === "parent-connect" && (
           React.createElement(React.Fragment, null
             , React.createElement('div', { className: "onboarding-title",}, "Connect to Your Child"   )
-            , React.createElement('div', { className: "onboarding-sub",}, "Once you're in, head to Group Chat → Parent View — any player profile linked to this email shows up automatically. You can do this any time."                          )
+            , React.createElement('div', { className: "onboarding-sub",}, "Once you're in, head to Group Chat → Parent View — any player linked to this email on this same device shows up there. It doesn't connect separate phones yet."                          )
             , React.createElement('button', { className: "generate-btn", disabled: saving, onClick: () => finish(),}, saving ? "Finishing…" : "Got It, Continue")
           )
         )
@@ -5369,6 +5369,56 @@ function isCompleteEmail(email) {
     && (/^[a-z]{2,63}$/i.test(ending) || /^xn--[a-z0-9-]*[a-z0-9]$/i.test(ending));
 }
 
+// Typing stays in this box. Nothing is saved until the full address is confirmed.
+// Keyed by player where it's used, so a draft never follows you to another player.
+function LinkEmailForm({ label, placeholder, note, linked, onLink }) {
+  const [draft, setDraft] = useState("");
+  const [asking, setAsking] = useState(null); // the exact address waiting for a yes
+  const [saving, setSaving] = useState(false);
+  const [problem, setProblem] = useState("");
+  const [unsure, setUnsure] = useState(false);
+  const review = () => {
+    const email = draft.trim().toLowerCase();
+    setProblem("");
+    if (!isCompleteEmail(email)) { setProblem("Enter the full email address, like name@email.com."); return; }
+    if (linked.includes(email)) { setProblem("That email is already linked."); return; }
+    setAsking(email);
+  };
+  const confirm = async () => {
+    if (saving) return;
+    setSaving(true); setProblem("");
+    const result = await onLink(asking);
+    setSaving(false);
+    setUnsure(result === "unknown");
+    if (result === "saved") { setDraft(""); setAsking(null); }
+    else if (result === "refused") { setAsking(null); setProblem("That email can't be added here because this player's links changed. Check the list and try again."); }
+    else if (result === "unknown") setProblem("We couldn't confirm whether that saved. It may already be linked. Tap Check Again.");
+    else setProblem("That didn't save, so nothing was linked. You can try again.");
+  };
+  const tap = { minHeight: 44 };
+  return (
+    React.createElement('div', { className: "field",}
+      , React.createElement('label', { className: "field-label", style: { marginBottom: 6 },}, label)
+      , React.createElement('div', { className: "lock-note", style: { marginBottom: 8 },}, note)
+      , asking ? (
+        React.createElement('div', null
+          , React.createElement('div', { className: "lock-note", style: { marginBottom: 10, overflowWrap: "anywhere" },}, "Link this exact email? ", React.createElement('b', { style: { color: "#F1EDE4" },}, asking))
+          , React.createElement('div', { style: { display: "flex", gap: 8 },}
+            , React.createElement('button', { className: "small-btn add", style: tap, disabled: saving, onClick: confirm,}, saving ? "Saving…" : unsure ? "Check Again" : problem ? "Try Again" : "Yes, Link It")
+            , React.createElement('button', { className: "small-btn", style: tap, disabled: saving, onClick: () => { setAsking(null); setProblem(unsure ? "The last email may already be linked. Reload to check." : ""); setUnsure(false); },}, "Change It")
+          )
+        )
+      ) : (
+        React.createElement('div', { style: { display: "flex", gap: 8 },}
+          , React.createElement('input', { className: "text-input", type: "email", autoCapitalize: "none", autoCorrect: "off", "aria-label": label, placeholder: placeholder, value: draft, onChange: (e) => { setDraft(e.target.value); setProblem(""); },} )
+          , React.createElement('button', { className: "small-btn add", style: tap, onClick: review,}, "Next")
+        )
+      )
+      , problem && React.createElement('div', { className: "error-text", role: "alert",}, problem)
+    )
+  );
+}
+
 const DEFAULT_PROGRAM = { week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 };
 
 function App() {
@@ -5415,6 +5465,7 @@ function App() {
   const lastSaveOf = useRef({}); // newest save started for each key; only that one can confirm it
   const shareTurn = useRef(0);
   const shareWrites = useRef(Promise.resolve());
+  const [shareStatus, setShareStatus] = useState({ done: false, ready: {} }); // which emails were read back as up to date
   const [shareCheck, setShareCheck] = useState(0); // re-runs sharing once a save is confirmed
   const turnShown = saveTurn.current; // which saves this render's data includes
   const startSave = (copyKey) => {
@@ -6449,16 +6500,24 @@ function App() {
   // really holds. An edit that failed is undone, so a later edit can never save it by accident.
   const profileWrites = useRef(Promise.resolve());
   const waitingEdits = useRef([]);
-  const patchProfile = (patch) => {
-    if (!isConfirmed("profile")) { alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return; }
+  // patch: the changed fields, or a function that works them out from the profile actually in
+  // storage when its turn comes ({} = already done, null = not allowed).
+  // quiet = nothing changes on screen until it's saved, and the caller shows any failure.
+  // Resolves to "saved", "refused", "failed" (storage was checked and doesn't have it)
+  // or "unknown" (storage couldn't be checked).
+  const patchProfile = (patch, quiet) => {
+    if (!isConfirmed("profile")) { if (!quiet) alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return Promise.resolve("failed"); }
     const gen = playerScope.gen, id = activeProfileId, key = pKey("player-profile");
     const live = () => gen === playerLoadGen.current;
-    if (!live()) return;
+    if (!live()) return Promise.resolve("failed");
+    const changes = (p, base) => (typeof p === "function" ? p(base) : p);
     const edit = { gen, patch };
     const turn = startSave(key);
-    waitingEdits.current.push(edit);
-    setProfile((prev) => ({ ...prev, ...patch }));
-    const show = (stored) => setProfile(waitingEdits.current.filter((e) => e.gen === gen).reduce((all, e) => ({ ...all, ...e.patch }), stored));
+    if (!quiet) {
+      waitingEdits.current.push(edit);
+      setProfile((prev) => ({ ...prev, ...changes(patch, prev) }));
+    }
+    const show = (stored) => setProfile(waitingEdits.current.filter((e) => e.gen === gen).reduce((all, e) => ({ ...all, ...changes(e.patch, all) }), stored));
     const stored = async () => {
       const raw = await readRaw(key);
       const saved = raw === null ? { parentEmail: "" } : JSON.parse(raw);
@@ -6466,36 +6525,48 @@ function App() {
       return { raw, profile: { ...blankProfile.current, ...saved } };
     };
     const save = async () => {
-      let next = null, saved = false;
+      let result = "unknown", now = null;
       try {
-        next = { ...(await stored()).profile, ...patch };
-        if (!next.parentCode) next.parentCode = Math.random().toString(36).slice(2, 8).toUpperCase();
-        saved = await saveAndConfirm(key, next, false, turn);
-      } catch (e) {}
+        now = await stored();
+        const change = changes(patch, now.profile);
+        if (change === null) result = "refused";
+        else if (typeof patch === "function" && !Object.keys(change).length) result = "saved";
+        else {
+          const next = { ...now.profile, ...change };
+          if (!next.parentCode) next.parentCode = Math.random().toString(36).slice(2, 8).toUpperCase();
+          now = null;
+          await saveAndConfirm(key, next, false, turn);
+          // Whatever that reported, storage decides.
+          now = await stored();
+          const after = typeof patch === "function" ? changes(patch, now.profile) : null;
+          const applied = now.raw === JSON.stringify(next) || (!!after && !Object.keys(after).length);
+          result = applied ? "saved" : "failed";
+        }
+      } catch (e) { result = "unknown"; now = null; }
       waitingEdits.current = waitingEdits.current.filter((e) => e !== edit);
-      if (!live()) return;
-      if (!saved) {
-        try {
-          const now = await stored();
-          if (!live()) return;
-          saveTurn.current++; // anything built from the undone edit is out of date
-          if (turn === lastSaveOf.current[key]) savedCopies.current[key] = now.raw;
-          show(now.profile);
-          setShareCheck((n) => n + 1);
-        } catch (e) {}
-        alert("That change couldn't be saved, so it was undone. Please try again.");
-        return;
+      if (!live()) return result;
+      if (now) {
+        if (result !== "saved") saveTurn.current++; // anything built from an undone edit is out of date
+        if (turn === lastSaveOf.current[key]) savedCopies.current[key] = now.raw;
+        show(now.profile);
+        setShareCheck((n) => n + 1);
       }
-      show(next);
-      const trimmed = (next.name || "").trim();
+      if (result !== "saved") {
+        if (!quiet) alert(result === "unknown" ? "We couldn't confirm whether that change saved. Please reload to check." : "That change couldn't be saved, so it was undone. Please try again.");
+        return result;
+      }
+      const trimmed = (now.profile.name || "").trim();
       const current = deviceProfiles.find((p) => p.id === id);
       if (trimmed && current && current.label !== trimmed) {
         const nextProfiles = deviceProfiles.map((p) => (p.id === id ? { ...p, label: trimmed } : p));
         setDeviceProfiles(nextProfiles);
         try { await window.storage.set("device-profiles", JSON.stringify({ profiles: nextProfiles, activeId: id })); } catch (e84) {}
       }
+      return result;
     };
-    profileWrites.current = profileWrites.current.then(save).catch(() => {});
+    const queued = profileWrites.current.then(save).catch(() => "unknown");
+    profileWrites.current = queued;
+    return queued;
   };
   const persistProfile = (next) => {
     const patch = {};
@@ -6605,18 +6676,27 @@ function App() {
 
   const visibleLibrary = getPool(ageGroup);
   const filteredLibrary = libFilter === "all" ? visibleLibrary : visibleLibrary.filter((d) => d.cat === libFilter);
-  const [newGrantEmail, setNewGrantEmail] = useState("");
-  const grantParentAccess = () => {
-    const email = newGrantEmail.trim().toLowerCase();
-    if (!email) return;
-    if (email === (profile.parentEmail || "").trim().toLowerCase()) { setNewGrantEmail(""); return; }
-    if ((profile.additionalParentEmails || []).includes(email)) { setNewGrantEmail(""); return; }
-    persistProfile({ ...profile, additionalParentEmails: [...(profile.additionalParentEmails || []), email] });
-    setNewGrantEmail("");
-  };
-  const revokeParentAccess = (email) => {
-    persistProfile({ ...profile, additionalParentEmails: (profile.additionalParentEmails || []).filter((e) => e !== email) });
-  };
+  const primaryEmail = (profile.parentEmail || "").trim().toLowerCase();
+  const hasPrimaryEmail = isCompleteEmail(primaryEmail); // a leftover half-typed address doesn't count
+  const extraEmails = profile.additionalParentEmails || [];
+  const linkedEmails = [primaryEmail, ...extraEmails.map((e) => String(e).trim().toLowerCase())];
+  // Checked against the stored profile when the save runs, not against what was on screen.
+  const cleanEmail = (e) => String(e || "").trim().toLowerCase();
+  const linkPrimaryEmail = (email) => patchProfile((p) => {
+    const primary = cleanEmail(p.parentEmail);
+    if (primary === email) return {};
+    if (isCompleteEmail(primary) || (p.additionalParentEmails || []).some((e) => cleanEmail(e) === email)) return null;
+    return { parentEmail: email };
+  }, true);
+  const linkExtraEmail = (email) => patchProfile((p) => {
+    const extras = p.additionalParentEmails || [];
+    if (cleanEmail(p.parentEmail) === email) return null;
+    return extras.some((e) => cleanEmail(e) === email) ? {} : { additionalParentEmails: [...extras, email] };
+  }, true);
+  const revokeParentAccess = (email) => patchProfile((p) => {
+    const extras = p.additionalParentEmails || [];
+    return extras.includes(email) ? { additionalParentEmails: extras.filter((e) => e !== email) } : {};
+  });
 
   const [showPrivacySection, setShowPrivacySection] = useState(false);
   const [showLinkedAccounts, setShowLinkedAccounts] = useState(false);
@@ -6659,6 +6739,7 @@ function App() {
 
   useEffect(() => {
     const turn = ++shareTurn.current; // an older snapshot stops as soon as a newer one starts
+    setShareStatus({ done: false, ready: {} });
     if (!profile.parentCode || !profile.name) return;
     // Share only when every part is confirmed to belong to this player.
     if (!["profile", "log", "goal", "submissions"].every(isConfirmed)) return;
@@ -6727,8 +6808,29 @@ function App() {
           if (current()) await window.storage.set(emailKey, JSON.stringify(next), true);
         });
       }
+      // Read each record back. "Ready" means it holds exactly this snapshot, once.
+      const ready = {};
+      const exact = JSON.stringify(snapshot);
+      for (const email of [...new Set(allEmails)].filter(isCompleteEmail)) {
+        try {
+          const mine = JSON.parse(await readRaw(`parent-share-email:${email}`, true)).filter((p) => !!p && typeof p === "object" && sameCode(p.code));
+          ready[email] = mine.length === 1 && JSON.stringify(mine[0]) === exact;
+        } catch (e) { ready[email] = false; }
+      }
+      const stillTrue = await verified();
+      if (turn === shareTurn.current && gen === playerLoadGen.current) setShareStatus({ done: true, ready: stillTrue ? ready : {} });
     })();
   }, [profile, completionLog, goalHistory, personalGoal, mySubmissionIds, videoSubmissions, playerScope, shareCheck]);
+
+  const linkStatus = (rawEmail) => {
+    const email = String(rawEmail).trim().toLowerCase();
+    if (!isCompleteEmail(email)) return "This address isn't complete, so nothing is shared with it.";
+    if (!(profile.name || "").trim()) return "Saved. Add the player's name in Edit Profile to finish.";
+    if (!shareStatus.done) return "Checking…";
+    if (shareStatus.ready[email]) return "Ready in Parent View on this device.";
+    return React.createElement(React.Fragment, null, "Saved, but Parent View on this device isn't up to date. "
+      , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: () => setShareCheck((n) => n + 1),}, "Check Again"));
+  };
 
   const lookupParentCode = async () => {
     if (!parentCodeInput.trim()) { setParentLookupError("Enter a code first."); return; }
@@ -10370,14 +10472,11 @@ function App() {
                   )
                   , showLinkedAccounts && (
                     React.createElement('div', { className: "settings-item-expand",}
-                      , profile.parentEmail && profile.parentEmail.trim() ? (
-                        React.createElement('div', { className: "lock-note", style: { marginBottom: 12 },}, "Linked to "  , React.createElement('b', { style: { color: "#F1EDE4" },}, profile.parentEmail), " — they see this automatically under Group Chat → Parent View, no extra step needed."               )
+                      , hasPrimaryEmail ? (
+                        React.createElement('div', { className: "lock-note", style: { marginBottom: 12, overflowWrap: "anywhere" },}, "Linked to "  , React.createElement('b', { style: { color: "#F1EDE4" },}, primaryEmail), React.createElement('div', { style: { marginTop: 4 },}, linkStatus(primaryEmail)))
                       ) : (
-                        React.createElement('div', { className: "field",}
-                          , React.createElement('label', { className: "field-label",}, "Parent / Guardian Email"   )
-                          , React.createElement('input', { className: "text-input", type: "email", placeholder: "parent@email.com", value: profile.parentEmail, onChange: (e) => persistProfile({ ...profile, parentEmail: e.target.value }),} )
-                          , React.createElement('div', { className: "lock-note", style: { marginTop: 6 },}, "Usually this fills itself in automatically once your parent has signed up. Only needed here if nobody was signed in yet when this profile was created."                         )
-                        )
+                        React.createElement(LinkEmailForm, { key: `primary:${playerScope.gen}`, label: "Parent / Guardian Email", placeholder: "parent@email.com", linked: linkedEmails, onLink: linkPrimaryEmail,
+                          note: "They can see this player in Parent View when they sign in on this device. It doesn't reach their own phone yet.",} )
                       )
 
                       , (profile.additionalParentEmails || []).length > 0 && (
@@ -10386,25 +10485,23 @@ function App() {
                           , profile.additionalParentEmails.map((email) => (
                             React.createElement('div', { key: email, className: "group-row", style: { padding: "8px 0" },}
                               , React.createElement('div', { className: "group-row-avatar small" ,}, initials(email))
-                              , React.createElement('div', { className: "group-row-info",}, React.createElement('div', { className: "group-row-name", style: { fontSize: 13 },}, email))
+                              , React.createElement('div', { className: "group-row-info",}, React.createElement('div', { className: "group-row-name", style: { fontSize: 13, overflowWrap: "anywhere" },}, email), React.createElement('div', { className: "lock-note", style: { marginTop: 4 },}, linkStatus(email)))
                               , React.createElement('button', { className: "small-btn danger" , onClick: () => revokeParentAccess(email),}, "Remove")
                             )
                           ))
                         )
                       )
 
+                      , extraEmails.length > 0 && React.createElement('div', { className: "lock-note", style: { marginTop: 6 },}, "Removing someone stops new updates. An older copy can still show in Parent View on this device.")
+
                       , React.createElement('div', { style: { marginTop: 14 },}
-                        , React.createElement('label', { className: "field-label", style: { marginBottom: 6 },}, "Grant Access To Someone Else"    )
-                        , React.createElement('div', { className: "lock-note", style: { marginBottom: 8 },}, "Add another parent, grandparent, or family member's email — they'll see this player automatically once they sign in with it."                   )
-                        , React.createElement('div', { style: { display: "flex", gap: 8 },}
-                          , React.createElement('input', { className: "text-input", type: "email", placeholder: "family@email.com", value: newGrantEmail, onChange: (e) => setNewGrantEmail(e.target.value),} )
-                          , React.createElement('button', { className: "small-btn add" , onClick: grantParentAccess,}, "Add")
-                        )
+                        , React.createElement(LinkEmailForm, { key: `extra:${playerScope.gen}`, label: "Grant Access To Someone Else", placeholder: "family@email.com", linked: linkedEmails, onLink: linkExtraEmail,
+                          note: "Add another parent, grandparent, or family member. They can see this player when they sign in on this device.",} )
                       )
 
                       , profile.name && (
                         React.createElement('div', { style: { marginTop: 14 },}
-                          , React.createElement('div', { className: "lock-note", style: { marginBottom: 8 },}, "Or share this code directly — works even without an email match:"           )
+                          , React.createElement('div', { className: "lock-note", style: { marginBottom: 8 },}, "Or use this code in Parent View on this device — no email needed:"           )
                           , React.createElement('div', { className: "share-code",}, profile.parentCode || "Save your profile to generate a code")
                         )
                       )
