@@ -59,7 +59,7 @@ window.storage = (function () {
       return new Promise(function (resolve, reject) {
         try {
           var raw = window.localStorage.getItem(keyFor(key, shared));
-          if (raw === null) { reject(new Error("not found")); return; }
+          if (raw === null) { var missing = new Error("not found"); missing.code = "HIM_STORAGE_KEY_MISSING"; reject(missing); return; }
           resolve({ key: key, value: raw, shared: !!shared });
         } catch (e) { reject(e); }
       });
@@ -5349,13 +5349,14 @@ function CoachNotesTool({ teamId, teamName, userId }) {
   );
 }
 
+const DEFAULT_PROGRAM = { week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 };
+
 function App() {
   const [tab, setTab] = useState("");
   const [previewTier, setPreviewTier] = useState("pro"); // everything free for now — default tier is Pro so nothing is locked. See EVERYTHING_FREE below to re-enable paywalls later.
 
   const [position, setPosition] = useState("Guard");
   const [profile, setProfile] = useState({ name: "", position: "Guard", ageOrGrade: "", height: "", weight: "", photoUrl: "", avatarColor: "#F1EDE4", contact: "", parentEmail: "" });
-  const [profileLoaded, setProfileLoaded] = useState(false);
   const [deviceProfiles, setDeviceProfiles] = useState([{ id: "default", brand: "him", label: "Player" }]);
   const [activeProfileId, setActiveProfileId] = useState(null); // null until loaded, so profile-scoped data doesn't load with the wrong key
   const [showAddProfile, setShowAddProfile] = useState(false);
@@ -5366,9 +5367,38 @@ function App() {
   // using the exact original key names (so nobody's existing data moves),
   // any additional profile gets its own namespaced key.
   const pKey = useCallback((base) => (activeProfileId && activeProfileId !== "default" ? `${base}:${activeProfileId}` : base), [activeProfileId]);
+  // Which player's saved data is in memory. Each load gets its own number, so a slow
+  // read from an earlier player (or an earlier try) can never land in the current one.
+  // ready = that group finished loading; bad = it exists but could not be read.
+  const playerLoadGen = useRef(0);
+  const [playerLoadTry, setPlayerLoadTry] = useState(0);
+  const [playerScope, setPlayerScope] = useState({ gen: 0, id: null, ready: {}, bad: {} });
+  const isLoaded = (group) => playerScope.id === activeProfileId && !!playerScope.ready[group];
+  const isConfirmed = (group) => isLoaded(group) && !playerScope.bad[group];
+  const profileLoaded = isLoaded("profile");
+  const submissionsLoaded = isLoaded("submissions");
+  const myDrillsLoaded = isLoaded("myDrills");
+  const savedLoaded = isLoaded("saved");
+  const scheduleLoaded = isLoaded("schedule");
+  const logLoaded = isLoaded("log");
+  const statsLoaded = isLoaded("stats");
+  const goalLoaded = isLoaded("goal");
+  const programLoaded = isLoaded("program");
+  const playerTabOrderLoaded = isLoaded("playerTabOrder");
+  const profileUnreadable = profileLoaded && !isConfirmed("profile");
+  // Every per-player save goes through here. Nothing is saved until that group is confirmed
+  // for this player. A save that finishes after switching still goes to its own player only.
+  const savePlayerData = async (group, base, next, setState) => {
+    if (!isConfirmed(group)) { alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return false; }
+    if (playerScope.gen === playerLoadGen.current) setState(next);
+    try {
+      if (next === null) await window.storage.delete(pKey(base));
+      else await window.storage.set(pKey(base), JSON.stringify(next));
+    } catch (e) {}
+    return true;
+  };
   const [mySubmissionIds, setMySubmissionIds] = useState([]);
   const [videoSubmissions, setVideoSubmissions] = useState([]);
-  const [submissionsLoaded, setSubmissionsLoaded] = useState(false);
   const [submitForm, setSubmitForm] = useState({ videoUrl: "", note: "" });
   const [videoMode, setVideoMode] = useState("link"); // "link" | "upload"
   const [uploadFile, setUploadFile] = useState(null);
@@ -5479,17 +5509,12 @@ function App() {
     })();
   }, [gSession]);
   const [myDrills, setMyDrills] = useState([]);
-  const [myDrillsLoaded, setMyDrillsLoaded] = useState(false);
   const [editingMyDrill, setEditingMyDrill] = useState(null);
-  const [savedLoaded, setSavedLoaded] = useState(false);
 
   const [schedule, setSchedule] = useState({});
-  const [scheduleLoaded, setScheduleLoaded] = useState(false);
-  const [program, setProgram] = useState({ week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 });
+  const [program, setProgram] = useState(DEFAULT_PROGRAM);
   const [completionLog, setCompletionLog] = useState([]);
-  const [logLoaded, setLogLoaded] = useState(false);
   const [playerStats, setPlayerStats] = useState([]);
-  const [statsLoaded, setStatsLoaded] = useState(false);
   const [statPreset, setStatPreset] = useState("ft_pct");
   const [statCustomLabel, setStatCustomLabel] = useState("");
   const [statCustomUnit, setStatCustomUnit] = useState("");
@@ -5497,10 +5522,8 @@ function App() {
   const [statDate, setStatDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [personalGoal, setPersonalGoal] = useState(null);
   const [goalHistory, setGoalHistory] = useState([]);
-  const [goalLoaded, setGoalLoaded] = useState(false);
   const [goalDraft, setGoalDraft] = useState("");
   const [goalTimeframeDays, setGoalTimeframeDays] = useState(28);
-  const [programLoaded, setProgramLoaded] = useState(false);
 
   const [userRole, setUserRole] = useState(null); // fetched from profiles.role for the signed-in Supabase user
   const earnedBadges = computeBadges(completionLog, mySubmissionIds, goalHistory);
@@ -5586,7 +5609,6 @@ function App() {
   };
 
   const [playerTabOrder, setPlayerTabOrder] = useState(null); // array of ids | null = default order
-  const [playerTabOrderLoaded, setPlayerTabOrderLoaded] = useState(false);
   const [coachTabOrder, setCoachTabOrder] = useState(null);
   const [coachTabOrderLoaded, setCoachTabOrderLoaded] = useState(false);
   const [coachPinnedTools, setCoachPinnedTools] = useState(null);
@@ -6148,90 +6170,42 @@ function App() {
   /* -------- profile-scoped data: reloads whenever the active profile changes -------- */
   useEffect(() => {
     if (!activeProfileId) return;
-    (async () => {
+    const gen = ++playerLoadGen.current;
+    const live = () => gen === playerLoadGen.current;
+    setPlayerScope({ gen, id: activeProfileId, ready: {}, bad: {} });
+    const isList = Array.isArray;
+    const isObject = (v) => !!v && typeof v === "object" && !Array.isArray(v);
+    const orNull = (check) => (v) => v === null || check(v);
+    // Only a key that truly isn't there counts as "nothing saved yet".
+    const read = async (key, isValid, empty, shared) => {
       try {
-        const res = await window.storage.get(pKey("saved-plans"));
-        setSavedPlans(res ? JSON.parse(res.value) : []);
-      } catch (e55) { setSavedPlans([]); }
-      setSavedLoaded(true);
-    })();
-    (async () => {
-      try {
-        const res = await window.storage.get(pKey("my-drills"));
-        setMyDrills(res ? JSON.parse(res.value) : []);
-      } catch (e56) { setMyDrills([]); }
-      setMyDrillsLoaded(true);
-    })();
-    (async () => {
-      try {
-        const res = await window.storage.get(pKey("weekly-schedule"));
-        setSchedule(res ? JSON.parse(res.value) : {});
-      } catch (e57) { setSchedule({}); }
-      setScheduleLoaded(true);
-    })();
-    (async () => {
-      try {
-        const res = await window.storage.get(pKey("training-program"));
-        setProgram((prev) => (res && res.value ? { ...prev, ...JSON.parse(res.value) } : { weeklyGoalDays: 3, dailyGoalMinutes: 20 }));
-      } catch (e58) {}
-      setProgramLoaded(true);
-    })();
-    (async () => {
-      try {
-        const res = await window.storage.get(pKey("completion-log"));
-        setCompletionLog(res ? JSON.parse(res.value) : []);
-      } catch (e59) { setCompletionLog([]); }
-      setLogLoaded(true);
-    })();
-    (async () => {
-      try {
-        const res = await window.storage.get(pKey("player-stats"));
-        setPlayerStats(res ? JSON.parse(res.value) : []);
-      } catch (e60) { setPlayerStats([]); }
-      setStatsLoaded(true);
-    })();
-    (async () => {
-      try {
-        const goalRes = await window.storage.get(pKey("personal-goal"));
-        setPersonalGoal(goalRes && goalRes.value ? JSON.parse(goalRes.value) : null);
-      } catch (e61) { setPersonalGoal(null); }
-      try {
-        const histRes = await window.storage.get(pKey("goal-history"));
-        setGoalHistory(histRes ? JSON.parse(histRes.value) : []);
-      } catch (e62) { setGoalHistory([]); }
-      setGoalLoaded(true);
-    })();
-    (async () => {
-      const blank = { name: "", position: "Guard", ageOrGrade: "", height: "", weight: "", photoUrl: "", avatarColor: "#F1EDE4", contact: "", parentEmail: _optionalChain([gSession, 'optionalAccess', _76 => _76.user, 'optionalAccess', _77 => _77.email]) || "", additionalParentEmails: [], shareStatsWithTeammates: false };
-      try {
-        const res = await window.storage.get(pKey("player-profile"));
-        setProfile(res && res.value ? { ...blank, ...JSON.parse(res.value) } : blank);
-      } catch (e63) {
-        // Nothing saved for this player yet (or it could not be read). Start blank so a new
-        // player never keeps the previous player's name, parent code or parent emails.
-        setProfile({ ...blank, parentEmail: "" });
-      }
-      setProfileLoaded(true);
-    })();
-    (async () => {
-      try {
-        const res = await window.storage.get(pKey("player-tab-order"));
-        setPlayerTabOrder(res && res.value ? JSON.parse(res.value) : null);
-      } catch (e64) { setPlayerTabOrder(null); }
-      setPlayerTabOrderLoaded(true);
-    })();
-    (async () => {
-      try {
-        const idsRes = await window.storage.get(pKey("my-submission-ids"));
-        setMySubmissionIds(idsRes ? JSON.parse(idsRes.value) : []);
-      } catch (e65) { setMySubmissionIds([]); }
-      try {
-        const subsRes = await window.storage.get("video-submissions", true);
-        setVideoSubmissions(subsRes ? JSON.parse(subsRes.value) : []);
-      } catch (e66) { setVideoSubmissions([]); }
-      setSubmissionsLoaded(true);
-    })();
-  }, [activeProfileId, pKey]);
+        const value = JSON.parse((await window.storage.get(key, shared)).value);
+        return isValid(value) ? { value, found: true } : { value: empty, bad: true };
+      } catch (e) { return { value: empty, bad: !(e && e.code === "HIM_STORAGE_KEY_MISSING") }; }
+    };
+    const load = async (group, reads, apply) => {
+      const results = await Promise.all(reads);
+      if (!live()) return;
+      apply(...results);
+      const bad = results.some((r) => r.bad);
+      setPlayerScope((prev) => (prev.gen === gen ? { ...prev, ready: { ...prev.ready, [group]: true }, bad: { ...prev.bad, [group]: bad } } : prev));
+    };
+    load("saved", [read(pKey("saved-plans"), isList, [])], (r) => setSavedPlans(r.value));
+    load("myDrills", [read(pKey("my-drills"), isList, [])], (r) => setMyDrills(r.value));
+    load("schedule", [read(pKey("weekly-schedule"), isObject, {})], (r) => setSchedule(r.value));
+    load("program", [read(pKey("training-program"), isObject, {})], (r) => setProgram({ ...DEFAULT_PROGRAM, ...r.value }));
+    load("log", [read(pKey("completion-log"), isList, [])], (r) => setCompletionLog(r.value));
+    load("stats", [read(pKey("player-stats"), isList, [])], (r) => setPlayerStats(r.value));
+    load("goal", [read(pKey("personal-goal"), orNull(isObject), null), read(pKey("goal-history"), isList, [])],
+      (goal, history) => { setPersonalGoal(goal.value); setGoalHistory(history.value); });
+    const blank = { name: "", position: "Guard", ageOrGrade: "", height: "", weight: "", photoUrl: "", avatarColor: "#F1EDE4", contact: "", parentEmail: _optionalChain([gSession, 'optionalAccess', _76 => _76.user, 'optionalAccess', _77 => _77.email]) || "", additionalParentEmails: [], shareStatsWithTeammates: false };
+    // No saved profile: start blank, never with the previous player's name, code or parent emails.
+    load("profile", [read(pKey("player-profile"), isObject, null)],
+      (r) => setProfile(r.found ? { ...blank, ...r.value } : { ...blank, parentEmail: "" }));
+    load("playerTabOrder", [read(pKey("player-tab-order"), orNull(isList), null)], (r) => setPlayerTabOrder(r.value));
+    load("submissions", [read(pKey("my-submission-ids"), isList, []), read("video-submissions", isList, [], true)],
+      (ids, subs) => { setMySubmissionIds(ids.value); setVideoSubmissions(subs.value); });
+  }, [activeProfileId, pKey, playerLoadTry]);
 
   const switchProfile = async (id) => {
     setActiveProfileId(id);
@@ -6297,10 +6271,7 @@ function App() {
     setLibrary(next);
     try { await window.storage.set("drill-library", JSON.stringify(next), true); } catch (e73) {}
   };
-  const persistMyDrills = async (next) => {
-    setMyDrills(next);
-    try { await window.storage.set(pKey("my-drills"), JSON.stringify(next)); } catch (e74) {}
-  };
+  const persistMyDrills = (next) => savePlayerData("myDrills", "my-drills", next, setMyDrills);
   const duplicateDrillForMe = (drill) => {
     const copy = { ...drill, id: `mine-${uid()}`, isPersonal: true, sourceId: drill.id, name: `${drill.name} (My Copy)` };
     persistMyDrills([copy, ...myDrills]);
@@ -6367,31 +6338,16 @@ function App() {
       return next;
     });
   };
-  const persistSavedPlans = async (next) => {
-    setSavedPlans(next);
-    try { await window.storage.set(pKey("saved-plans"), JSON.stringify(next)); } catch (e76) {}
-  };
-  const persistSchedule = async (next) => {
-    setSchedule(next);
-    try { await window.storage.set(pKey("weekly-schedule"), JSON.stringify(next)); } catch (e77) {}
-  };
-  const persistProgram = async (next) => {
-    setProgram(next);
-    try { await window.storage.set(pKey("training-program"), JSON.stringify(next)); } catch (e78) {}
-  };
-  const persistCompletionLog = async (next) => {
-    setCompletionLog(next);
-    try { await window.storage.set(pKey("completion-log"), JSON.stringify(next)); } catch (e79) {}
-  };
+  const persistSavedPlans = (next) => savePlayerData("saved", "saved-plans", next, setSavedPlans);
+  const persistSchedule = (next) => savePlayerData("schedule", "weekly-schedule", next, setSchedule);
+  const persistProgram = (next) => savePlayerData("program", "training-program", next, setProgram);
+  const persistCompletionLog = (next) => savePlayerData("log", "completion-log", next, setCompletionLog);
 
   useEffect(() => {
     document.title = brandLabel === "her" ? "Becoming Her." : "Becoming Him.";
   }, [brandLabel]);
 
-  const persistPlayerStats = async (next) => {
-    setPlayerStats(next);
-    try { await window.storage.set(pKey("player-stats"), JSON.stringify(next)); } catch (e80) {}
-  };
+  const persistPlayerStats = (next) => savePlayerData("stats", "player-stats", next, setPlayerStats);
   const addStatEntry = () => {
     const preset = STAT_PRESETS.find((p) => p.key === statPreset);
     const label = statPreset === "custom" ? statCustomLabel.trim() : _optionalChain([preset, 'optionalAccess', _81 => _81.label]);
@@ -6414,17 +6370,8 @@ function App() {
     return badgesAfter.filter((b) => b.tierIndex > (_nullishCoalesce(tiersBefore[b.id], () => ( -1))));
   };
 
-  const persistPersonalGoal = async (next) => {
-    setPersonalGoal(next);
-    try {
-      if (next) await window.storage.set(pKey("personal-goal"), JSON.stringify(next));
-      else await window.storage.delete("personal-goal");
-    } catch (e81) {}
-  };
-  const persistGoalHistory = async (next) => {
-    setGoalHistory(next);
-    try { await window.storage.set(pKey("goal-history"), JSON.stringify(next)); } catch (e82) {}
-  };
+  const persistPersonalGoal = (next) => savePlayerData("goal", "personal-goal", next, setPersonalGoal);
+  const persistGoalHistory = (next) => savePlayerData("goal", "goal-history", next, setGoalHistory);
   const setNewGoal = () => {
     if (!goalDraft.trim()) { setError("Write down what you're working toward first."); return; }
     setError("");
@@ -6444,8 +6391,8 @@ function App() {
 
   const persistProfile = async (next) => {
     const withCode = next.parentCode ? next : { ...next, parentCode: Math.random().toString(36).slice(2, 8).toUpperCase() };
-    setProfile(withCode);
-    try { await window.storage.set(pKey("player-profile"), JSON.stringify(withCode)); } catch (e83) {}
+    if (!(await savePlayerData("profile", "player-profile", withCode, setProfile))) return;
+    if (playerScope.gen !== playerLoadGen.current) return;
     if (withCode.name && withCode.name.trim()) {
       const trimmed = withCode.name.trim();
       const current = deviceProfiles.find((p) => p.id === activeProfileId);
@@ -6488,10 +6435,7 @@ function App() {
     reader.onerror = () => { setPhotoUploadError("Couldn't read that file."); setPhotoUploading(false); };
     reader.readAsDataURL(file);
   };
-  const persistMySubmissionIds = async (next) => {
-    setMySubmissionIds(next);
-    try { await window.storage.set(pKey("my-submission-ids"), JSON.stringify(next)); } catch (e85) {}
-  };
+  const persistMySubmissionIds = (next) => savePlayerData("submissions", "my-submission-ids", next, setMySubmissionIds);
   const persistVideoSubmissions = async (next) => {
     setVideoSubmissions(next);
     try { await window.storage.set("video-submissions", JSON.stringify(next), true); } catch (e86) {}
@@ -6611,7 +6555,9 @@ function App() {
   const isElite = EVERYTHING_FREE || previewTier === "elite" || isAdmin;
 
   useEffect(() => {
-    if (!profile.parentCode || !profile.name || !logLoaded || !goalLoaded || !submissionsLoaded) return;
+    if (!profile.parentCode || !profile.name) return;
+    // Share only when every part is confirmed to belong to this player.
+    if (!["profile", "log", "goal", "submissions"].every(isConfirmed)) return;
     const recentSessions = completionLog.slice(-7).reverse();
     const myVideos = mySubmissionIds
       .map((id) => videoSubmissions.find((s) => s.id === id))
@@ -6627,6 +6573,15 @@ function App() {
       recentSessions, myVideos, updatedAt: new Date().toISOString(),
     };
     (async () => {
+      // An older bug could save two players on this device under one parent code. Sharing either
+      // would replace the other in their parent's view, so hold both until that is repaired.
+      for (const other of deviceProfiles) {
+        if (other.id === activeProfileId) continue;
+        try {
+          const saved = JSON.parse((await window.storage.get(other.id === "default" ? "player-profile" : `player-profile:${other.id}`)).value);
+          if (saved && saved.parentCode === profile.parentCode) return;
+        } catch (e) {}
+      }
       try { await window.storage.set(`parent-share:${profile.parentCode}`, JSON.stringify(snapshot), true); } catch (e93) {}
       const allEmails = [profile.parentEmail, ...(profile.additionalParentEmails || [])]
         .filter((e) => e && e.trim())
@@ -6641,7 +6596,7 @@ function App() {
         } catch (e94) {}
       }
     })();
-  }, [profile, completionLog, goalHistory, personalGoal, mySubmissionIds, videoSubmissions, logLoaded, goalLoaded, submissionsLoaded]);
+  }, [profile, completionLog, goalHistory, personalGoal, mySubmissionIds, videoSubmissions, playerScope]);
 
   const lookupParentCode = async () => {
     if (!parentCodeInput.trim()) { setParentLookupError("Enter a code first."); return; }
@@ -10198,6 +10153,14 @@ function App() {
         , tab === "profile" && (
           !profileLoaded ? (
             React.createElement('div', { className: "card loading-row" ,}, "LOADING…")
+          ) : profileUnreadable ? (
+            React.createElement('div', { className: "card" ,}
+              , React.createElement('div', { className: "lock-note", style: { marginBottom: 12 },}, "This player's saved profile couldn't be read. Nothing was changed.")
+              , React.createElement('button', { className: "generate-btn", style: { marginTop: 0 }, onClick: () => setPlayerLoadTry((n) => n + 1),}, "Try Again")
+              , deviceProfiles.filter((p) => p.id !== activeProfileId).map((p) => (
+                React.createElement('button', { key: p.id, className: "generate-btn secondary", onClick: () => switchProfile(p.id),}, "Switch to ", p.label)
+              ))
+            )
           ) : (
             React.createElement(React.Fragment, null
             , isAdmin && (
@@ -10563,6 +10526,14 @@ function App() {
         , tab === "editprofile" && (
           !profileLoaded || !submissionsLoaded ? (
             React.createElement('div', { className: "card loading-row" ,}, "LOADING…")
+          ) : profileUnreadable ? (
+            React.createElement('div', { className: "card" ,}
+              , React.createElement('div', { className: "lock-note", style: { marginBottom: 12 },}, "This player's saved profile couldn't be read. Nothing was changed.")
+              , React.createElement('button', { className: "generate-btn", style: { marginTop: 0 }, onClick: () => setPlayerLoadTry((n) => n + 1),}, "Try Again")
+              , deviceProfiles.filter((p) => p.id !== activeProfileId).map((p) => (
+                React.createElement('button', { key: p.id, className: "generate-btn secondary", onClick: () => switchProfile(p.id),}, "Switch to ", p.label)
+              ))
+            )
           ) : (
             React.createElement(React.Fragment, null
             , React.createElement('div', { className: "card",}
@@ -10697,6 +10668,14 @@ function App() {
         , tab === "videos" && (
           !profileLoaded || !submissionsLoaded ? (
             React.createElement('div', { className: "card loading-row" ,}, "LOADING…")
+          ) : profileUnreadable ? (
+            React.createElement('div', { className: "card" ,}
+              , React.createElement('div', { className: "lock-note", style: { marginBottom: 12 },}, "This player's saved profile couldn't be read. Nothing was changed.")
+              , React.createElement('button', { className: "generate-btn", style: { marginTop: 0 }, onClick: () => setPlayerLoadTry((n) => n + 1),}, "Try Again")
+              , deviceProfiles.filter((p) => p.id !== activeProfileId).map((p) => (
+                React.createElement('button', { key: p.id, className: "generate-btn secondary", onClick: () => switchProfile(p.id),}, "Switch to ", p.label)
+              ))
+            )
           ) : (
             React.createElement('div', { className: "card",}
               , React.createElement('div', { className: "field-label", style: { marginBottom: 14 },}, "My Videos For Coach Wayne"    )
