@@ -5376,6 +5376,7 @@ function LinkEmailForm({ label, placeholder, note, linked, onLink }) {
   const [asking, setAsking] = useState(null); // the exact address waiting for a yes
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState("");
+  const [unsure, setUnsure] = useState(false);
   const review = () => {
     const email = draft.trim().toLowerCase();
     setProblem("");
@@ -5386,9 +5387,12 @@ function LinkEmailForm({ label, placeholder, note, linked, onLink }) {
   const confirm = async () => {
     if (saving) return;
     setSaving(true); setProblem("");
-    const saved = await onLink(asking);
+    const result = await onLink(asking);
     setSaving(false);
-    if (saved) { setDraft(""); setAsking(null); }
+    setUnsure(result === "unknown");
+    if (result === "saved") { setDraft(""); setAsking(null); }
+    else if (result === "refused") { setAsking(null); setProblem("That email can't be added here because this player's links changed. Check the list and try again."); }
+    else if (result === "unknown") setProblem("We couldn't confirm whether that saved. It may already be linked. Tap Check Again.");
     else setProblem("That didn't save, so nothing was linked. You can try again.");
   };
   const tap = { minHeight: 44 };
@@ -5400,8 +5404,8 @@ function LinkEmailForm({ label, placeholder, note, linked, onLink }) {
         React.createElement('div', null
           , React.createElement('div', { className: "lock-note", style: { marginBottom: 10, overflowWrap: "anywhere" },}, "Link this exact email? ", React.createElement('b', { style: { color: "#F1EDE4" },}, asking))
           , React.createElement('div', { style: { display: "flex", gap: 8 },}
-            , React.createElement('button', { className: "small-btn add", style: tap, disabled: saving, onClick: confirm,}, saving ? "Saving…" : problem ? "Try Again" : "Yes, Link It")
-            , React.createElement('button', { className: "small-btn", style: tap, disabled: saving, onClick: () => { setAsking(null); setProblem(""); },}, "Change It")
+            , React.createElement('button', { className: "small-btn add", style: tap, disabled: saving, onClick: confirm,}, saving ? "Saving…" : unsure ? "Check Again" : problem ? "Try Again" : "Yes, Link It")
+            , React.createElement('button', { className: "small-btn", style: tap, disabled: saving, onClick: () => { setAsking(null); setProblem(unsure ? "The last email may already be linked. Reload to check." : ""); setUnsure(false); },}, "Change It")
           )
         )
       ) : (
@@ -6496,20 +6500,24 @@ function App() {
   // really holds. An edit that failed is undone, so a later edit can never save it by accident.
   const profileWrites = useRef(Promise.resolve());
   const waitingEdits = useRef([]);
-  // Resolves to true only once the change is really saved. quiet = nothing changes on
-  // screen until it's saved, and the caller shows any failure.
+  // patch: the changed fields, or a function that works them out from the profile actually in
+  // storage when its turn comes ({} = already done, null = not allowed).
+  // quiet = nothing changes on screen until it's saved, and the caller shows any failure.
+  // Resolves to "saved", "refused", "failed" (storage was checked and doesn't have it)
+  // or "unknown" (storage couldn't be checked).
   const patchProfile = (patch, quiet) => {
-    if (!isConfirmed("profile")) { if (!quiet) alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return Promise.resolve(false); }
+    if (!isConfirmed("profile")) { if (!quiet) alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return Promise.resolve("failed"); }
     const gen = playerScope.gen, id = activeProfileId, key = pKey("player-profile");
     const live = () => gen === playerLoadGen.current;
-    if (!live()) return Promise.resolve(false);
+    if (!live()) return Promise.resolve("failed");
+    const changes = (p, base) => (typeof p === "function" ? p(base) : p);
     const edit = { gen, patch };
     const turn = startSave(key);
     if (!quiet) {
       waitingEdits.current.push(edit);
-      setProfile((prev) => ({ ...prev, ...patch }));
+      setProfile((prev) => ({ ...prev, ...changes(patch, prev) }));
     }
-    const show = (stored) => setProfile(waitingEdits.current.filter((e) => e.gen === gen).reduce((all, e) => ({ ...all, ...e.patch }), stored));
+    const show = (stored) => setProfile(waitingEdits.current.filter((e) => e.gen === gen).reduce((all, e) => ({ ...all, ...changes(e.patch, all) }), stored));
     const stored = async () => {
       const raw = await readRaw(key);
       const saved = raw === null ? { parentEmail: "" } : JSON.parse(raw);
@@ -6517,39 +6525,48 @@ function App() {
       return { raw, profile: { ...blankProfile.current, ...saved } };
     };
     const save = async () => {
-      let next = null, saved = false;
+      let result = "unknown", now = null;
       try {
-        next = { ...(await stored()).profile, ...patch };
-        if (!next.parentCode) next.parentCode = Math.random().toString(36).slice(2, 8).toUpperCase();
-        saved = await saveAndConfirm(key, next, false, turn);
-      } catch (e) {}
+        now = await stored();
+        const change = changes(patch, now.profile);
+        if (change === null) result = "refused";
+        else if (typeof patch === "function" && !Object.keys(change).length) result = "saved";
+        else {
+          const next = { ...now.profile, ...change };
+          if (!next.parentCode) next.parentCode = Math.random().toString(36).slice(2, 8).toUpperCase();
+          now = null;
+          await saveAndConfirm(key, next, false, turn);
+          // Whatever that reported, storage decides.
+          now = await stored();
+          const after = typeof patch === "function" ? changes(patch, now.profile) : null;
+          const applied = now.raw === JSON.stringify(next) || (!!after && !Object.keys(after).length);
+          result = applied ? "saved" : "failed";
+        }
+      } catch (e) { result = "unknown"; now = null; }
       waitingEdits.current = waitingEdits.current.filter((e) => e !== edit);
-      if (!live()) return saved;
-      if (!saved) {
-        try {
-          const now = await stored();
-          if (!live()) return false;
-          saveTurn.current++; // anything built from the undone edit is out of date
-          if (turn === lastSaveOf.current[key]) savedCopies.current[key] = now.raw;
-          show(now.profile);
-          setShareCheck((n) => n + 1);
-        } catch (e) {}
-        if (!quiet) alert("That change couldn't be saved, so it was undone. Please try again.");
-        return false;
+      if (!live()) return result;
+      if (now) {
+        if (result !== "saved") saveTurn.current++; // anything built from an undone edit is out of date
+        if (turn === lastSaveOf.current[key]) savedCopies.current[key] = now.raw;
+        show(now.profile);
+        setShareCheck((n) => n + 1);
       }
-      show(next);
-      const trimmed = (next.name || "").trim();
+      if (result !== "saved") {
+        if (!quiet) alert(result === "unknown" ? "We couldn't confirm whether that change saved. Please reload to check." : "That change couldn't be saved, so it was undone. Please try again.");
+        return result;
+      }
+      const trimmed = (now.profile.name || "").trim();
       const current = deviceProfiles.find((p) => p.id === id);
       if (trimmed && current && current.label !== trimmed) {
         const nextProfiles = deviceProfiles.map((p) => (p.id === id ? { ...p, label: trimmed } : p));
         setDeviceProfiles(nextProfiles);
         try { await window.storage.set("device-profiles", JSON.stringify({ profiles: nextProfiles, activeId: id })); } catch (e84) {}
       }
-      return true;
+      return result;
     };
-    const result = profileWrites.current.then(save).catch(() => false);
-    profileWrites.current = result;
-    return result;
+    const queued = profileWrites.current.then(save).catch(() => "unknown");
+    profileWrites.current = queued;
+    return queued;
   };
   const persistProfile = (next) => {
     const patch = {};
@@ -6663,11 +6680,23 @@ function App() {
   const hasPrimaryEmail = isCompleteEmail(primaryEmail); // a leftover half-typed address doesn't count
   const extraEmails = profile.additionalParentEmails || [];
   const linkedEmails = [primaryEmail, ...extraEmails.map((e) => String(e).trim().toLowerCase())];
-  const linkPrimaryEmail = (email) => patchProfile({ parentEmail: email }, true);
-  const linkExtraEmail = (email) => patchProfile({ additionalParentEmails: [...extraEmails, email] }, true);
-  const revokeParentAccess = (email) => {
-    persistProfile({ ...profile, additionalParentEmails: (profile.additionalParentEmails || []).filter((e) => e !== email) });
-  };
+  // Checked against the stored profile when the save runs, not against what was on screen.
+  const cleanEmail = (e) => String(e || "").trim().toLowerCase();
+  const linkPrimaryEmail = (email) => patchProfile((p) => {
+    const primary = cleanEmail(p.parentEmail);
+    if (primary === email) return {};
+    if (isCompleteEmail(primary) || (p.additionalParentEmails || []).some((e) => cleanEmail(e) === email)) return null;
+    return { parentEmail: email };
+  }, true);
+  const linkExtraEmail = (email) => patchProfile((p) => {
+    const extras = p.additionalParentEmails || [];
+    if (cleanEmail(p.parentEmail) === email) return null;
+    return extras.some((e) => cleanEmail(e) === email) ? {} : { additionalParentEmails: [...extras, email] };
+  }, true);
+  const revokeParentAccess = (email) => patchProfile((p) => {
+    const extras = p.additionalParentEmails || [];
+    return extras.includes(email) ? { additionalParentEmails: extras.filter((e) => e !== email) } : {};
+  });
 
   const [showPrivacySection, setShowPrivacySection] = useState(false);
   const [showLinkedAccounts, setShowLinkedAccounts] = useState(false);
