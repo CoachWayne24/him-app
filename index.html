@@ -1918,6 +1918,7 @@ function CalendarUpload({ events, store, disabled, onRefresh, onAdd }) {
   const [note, setNote] = useState("");
   const [working, setWorking] = useState(false);
   const turn = useRef(0);
+  useEffect(() => () => { turn.current++; }, []); // leaving this team, account or role stops anything still running
   const choose = async (f) => {
     const mine = ++turn.current;
     setFile(null); setNote("");
@@ -1934,11 +1935,15 @@ function CalendarUpload({ events, store, disabled, onRefresh, onAdd }) {
     } catch (e) { if (mine === turn.current) setNote(e.plain || "That file couldn't be read as a calendar. Nothing was added."); }
   };
   const add = async () => {
+    const mine = turn.current;
+    const stopped = () => mine !== turn.current;
     setWorking(true); setNote("");
     // Compare with the schedule as it is right now, not as it was when the file was opened.
     const now = await onRefresh();
+    if (stopped()) return;
     let rows, imported;
     try { imported = await readImported(); rows = now && calendarRows(file.text, now, imported); } catch (e) {}
+    if (stopped()) return;
     if (!rows) { setWorking(false); setNote("The current schedule couldn't be checked, so nothing was added. Please try again."); return; }
     if (rows.some((r, i) => r.status !== file.rows[i].status)) {
       setFile({ ...file, rows });
@@ -1947,6 +1952,7 @@ function CalendarUpload({ events, store, disabled, onRefresh, onAdd }) {
     }
     const chosen = rows.filter((r, i) => picked.has(i));
     const problem = await onAdd(chosen.map((r) => ({ title: r.title.trim(), event_type: type, start_time: r.start, location: r.place || null })));
+    if (stopped()) return;
     setWorking(false);
     if (problem) { setNote(problem); return; }
     chosen.forEach((r) => { if (r.uid) imported[r.uid] = when(r); });
@@ -2130,6 +2136,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const scheduleVisit = useRef({ scope: null, n: 0 }); // a new number every time any of them changes, even A to B to A
   if (scheduleVisit.current.scope !== scheduleScope) scheduleVisit.current = { scope: scheduleScope, n: scheduleVisit.current.n + 1 };
   const visit = scheduleVisit.current.n;
+  useEffect(() => () => { scheduleVisit.current = { scope: null, n: scheduleVisit.current.n + 1 }; }, []);
   const loadEvents = useCallback(async () => {
     if (visit !== scheduleVisit.current.n) return; // an old copy of this function, from an earlier visit
     const turn = ++scheduleTurn.current;
@@ -2193,6 +2200,9 @@ function GroupsHub({ session, onSignOut, initialView }) {
   // Saves events with ids chosen here, then checks which ones are really there.
   // "saved" | "failed" | "unknown". Trying again uses the same ids, so nothing is added twice.
   const saveEvents = async (rows) => {
+    const left = () => visit !== scheduleVisit.current.n;
+    const stop = { result: "failed", message: "You switched teams or accounts, so nothing was added." };
+    if (left()) return stop;
     const seen = {};
     const keys = rows.map((r) => { const k = JSON.stringify(r); seen[k] = (seen[k] || 0) + 1; return `${k}#${seen[k]}`; });
     // Kept on this device until the save is confirmed, so it still works after closing the app.
@@ -2213,6 +2223,13 @@ function GroupsHub({ session, onSignOut, initialView }) {
       return { id: ids.get(keys[i]), ...r };
     });
     try { await keep(); } catch (e) { return { result: "failed", message: "This device's storage is full, so nothing was added. Free up space and try again." }; }
+    // Right before sending: same account, team and role on screen, and still a coach here.
+    try {
+      const me = await sb.from("team_members").select("team_id, user_id, role").eq("team_id", activeTeamId).eq("user_id", userId);
+      if (left()) return stop;
+      const row = !me.error && Array.isArray(me.data) && me.data.length === 1 ? me.data[0] : null;
+      if (!row || row.team_id !== activeTeamId || row.user_id !== userId || row.role !== "coach") return { result: "failed", message: "Your coach access to this team couldn't be confirmed, so nothing was added." };
+    } catch (e) { return { result: "failed", message: "Your coach access to this team couldn't be checked, so nothing was added. Please try again." }; }
     let failure = null;
     try { failure = (await sb.from("team_events").insert(withIds)).error; } catch (e) { failure = e; }
     if (failure) {
@@ -6508,8 +6525,14 @@ function App() {
   const [joinRequestsLoading, setJoinRequestsLoading] = useState(false);
   const joinRequestsTurn = useRef(0); // only the newest read may show its result
   const [joinRequestsFor, setJoinRequestsFor] = useState(null); // the account and team the list on screen belongs to
+  const joinRequestsForRef = useRef(null);
+  joinRequestsForRef.current = joinRequestsFor;
   const joinScope = (teamId) => (gSession ? `${gSession.user.id}:${teamId}` : null);
   const [joinRequestsFailed, setJoinRequestsFailed] = useState(""); // what went wrong, if anything
+  // Answers we sent but couldn't confirm: scope -> request ids. Kept until the server gives a clear
+  // answer, so a list that comes back empty is never read as "all done".
+  const unsureRequests = useRef({});
+  const [unsureCount, setUnsureCount] = useState(0);
   const [joinRequestAction, setJoinRequestAction] = useState({}); // requestId -> { working, note }
   // The full pending list for one team, null if it can't be trusted, or "not-coach".
   const readPendingRequests = async (teamId) => {
@@ -6524,12 +6547,30 @@ function App() {
       return me.data.length === 1 && me.data[0].team_id === teamId && me.data[0].user_id === gSession.user.id && me.data[0].role === "coach" ? data : "not-coach";
     } catch (e42) { return null; }
   };
+  // "approved", "denied" or "pending" only if this exact request says so. Otherwise null.
+  const readRequestStatus = async (id, teamId) => {
+    try {
+      const { data, error } = await sb.from("team_join_requests").select("id, team_id, status").eq("id", id).eq("team_id", teamId);
+      const row = !error && Array.isArray(data) && data.length === 1 ? data[0] : null;
+      return row && row.id === id && row.team_id === teamId && ["approved", "denied", "pending"].includes(row.status) ? row.status : null;
+    } catch (e) { return null; }
+  };
   const loadJoinRequests = async (teamId) => {
     if (!teamId) return;
     const turn = ++joinRequestsTurn.current;
     setJoinRequestsLoading(true);
+    const scope = joinScope(teamId);
     const rows = await readPendingRequests(teamId);
+    const unsure = new Set(unsureRequests.current[scope] || []);
+    for (const id of [...unsure]) {
+      const listed = Array.isArray(rows) && rows.some((r) => r.id === id);
+      if (listed) { unsure.delete(id); continue; } // clearly still waiting, so it can be answered again
+      const status = await readRequestStatus(id, teamId);
+      if (status === "approved" || status === "denied") unsure.delete(id);
+    }
     if (turn !== joinRequestsTurn.current) return;
+    unsureRequests.current[scope] = [...unsure];
+    setUnsureCount(unsure.size);
     setPendingJoinRequests(Array.isArray(rows) ? rows : []);
     setJoinRequestsFor(joinScope(teamId));
     setJoinRequestsFailed(rows === "not-coach" ? "Your coach access to this team couldn't be confirmed." : rows ? "" : "Couldn't load join requests.");
@@ -6563,17 +6604,17 @@ function App() {
       const { data, error } = await sb.rpc(approve ? "approve_join_request" : "deny_join_request", { _request_id: request.id });
       failure = error || (data === false ? {} : null);
     } catch (e) { failure = e; }
-    // "approved" or "denied" only if this exact request says so.
-    let status = null;
-    try {
-      const { data, error } = await sb.from("team_join_requests").select("id, team_id, status").eq("id", request.id).eq("team_id", request.team_id);
-      if (!error && Array.isArray(data) && data.length === 1 && data[0].id === request.id && data[0].team_id === request.team_id) status = data[0].status;
-    } catch (e) {}
+    const status = await readRequestStatus(request.id, request.team_id);
     const answered = status === "approved" || status === "denied";
     // Not seeing the request isn't proof of anything. It stays listed until a fresh list says otherwise.
     if (!answered) {
-      note({ note: status === "pending" ? (failure && failure.message) || `That request wasn't ${approve ? "approved" : "denied"}. Please try again.` : "We couldn't confirm whether that saved. Refresh the list before trying again." });
-      if ((await readPendingRequests(request.team_id)) === "not-coach") loadJoinRequests(request.team_id); // clears the list
+      note({ note: status === "pending" ? (failure && failure.message) || `That request wasn't ${approve ? "approved" : "denied"}. Please try again.` : "We couldn't confirm whether that saved. Check the list before trying again." });
+if (status !== "pending") {
+        const scope = joinScope(request.team_id);
+        unsureRequests.current[scope] = [...new Set([...(unsureRequests.current[scope] || []), request.id])];
+      }
+      // Read the list again. If it, or this account's coach access, can't be confirmed, the names are cleared.
+      if (joinRequestsForRef.current === joinScope(request.team_id)) await loadJoinRequests(request.team_id);
       return;
     }
     note({});
@@ -9923,13 +9964,15 @@ function App() {
                 return (
                   React.createElement('div', null
                     , React.createElement('div', { className: "lock-note", style: { marginBottom: 12 },}, "Players can request to join this team on their own — approve only the ones you recognize."                )
+                    , joinRequestsFor === joinScope(activeId) && unsureCount > 0 && React.createElement('div', { className: "error-text", role: "status", style: { marginBottom: 10 },}, `We couldn't confirm ${unsureCount === 1 ? "an earlier answer" : `${unsureCount} earlier answers`}. Check your roster too.`
+                      , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, disabled: joinRequestsLoading, onClick: () => loadJoinRequests(activeId),}, "Check Again"))
                     , joinRequestsLoading || joinRequestsFor !== joinScope(activeId) ? (
                       React.createElement('div', { className: "loading-row",}, "Loading…")
                     ) : joinRequestsFailed ? (
                       React.createElement('div', { className: "lock-note", role: "status",}, joinRequestsFailed
                         , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: () => loadJoinRequests(activeId),}, "Try Again"))
                     ) : pendingJoinRequests.length === 0 ? (
-                      React.createElement('div', { className: "empty-state",}, "No pending requests right now."    )
+                      unsureCount > 0 ? null : React.createElement('div', { className: "empty-state",}, "No pending requests right now."    )
                     ) : (
                       pendingJoinRequests.map((r) => (
                         React.createElement('div', { key: r.id, className: "drill-card", style: { marginBottom: 10 },}
