@@ -5460,6 +5460,15 @@ function RemoveEmailConfirm({ email, onRemove, onClose }) {
   );
 }
 
+// 6 characters, no look-alikes. Same length as the codes already in use.
+function newParentCode(taken) {
+  const letters = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  for (;;) {
+    const code = Array.from(crypto.getRandomValues(new Uint8Array(6)), (n) => letters[n % 32]).join("");
+    if (!taken.has(code)) return code;
+  }
+}
+
 const DEFAULT_PROGRAM = { week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 };
 
 function App() {
@@ -5517,6 +5526,7 @@ function App() {
   // False if another player on this device has the same parent code. Throws if that can't be checked.
   const isOnlyPlayerWithCode = async (code, playerId) => {
     const same = (c) => String(c || "").trim().toUpperCase() === String(code || "").trim().toUpperCase();
+    if ((await readRaw("parent-code-repair")) !== null) return false; // hold everything while codes are being fixed
     const list = await readRaw("device-profiles");
     const ids = new Set([...deviceProfiles, ...(list === null ? [] : JSON.parse(list).profiles)].map((p) => p.id));
     for (const id of ids) {
@@ -6807,6 +6817,98 @@ function App() {
       note(cleared ? undefined : "stuck");
     });
   }, [profile, playerScope, cleanupTry]);
+
+  // Older versions could save two players on this device under one parent code. Each player's own
+  // profile and history are already stored separately, so only the code has to change. Every affected
+  // player gets a new one, so nothing has to guess who the old code belonged to.
+  const [sharedCode, setSharedCode] = useState(null); // { names, repairing } | null
+  const [codeRepair, setCodeRepair] = useState(""); // "" | "working" | "stuck" | "done"
+  const codeRepairBusy = useRef(false);
+  const codeRepairResumed = useRef(false); // an interrupted fix resumes by itself once, then waits for a tap
+  const sameParentCode = (a, b) => String(a || "").trim().toUpperCase() === String(b || "").trim().toUpperCase();
+  const readPlayers = async () => {
+    const list = await readRaw("device-profiles");
+    const ids = [...new Set([...deviceProfiles, ...(list === null ? [] : JSON.parse(list).profiles)].map((p) => p.id))];
+    const players = [];
+    for (const id of ids) {
+      const key = id === "default" ? "player-profile" : `player-profile:${id}`;
+      const raw = await readRaw(key);
+      if (raw === null) continue;
+      const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("unreadable profile");
+      players.push({ id, key, saved });
+    }
+    return players;
+  };
+  useEffect(() => {
+    if (!isConfirmed("profile")) return;
+    let stale = false;
+    (async () => {
+      try {
+        const plan = await readRaw("parent-code-repair");
+        const players = await readPlayers();
+        const code = plan === null ? profile.parentCode : JSON.parse(plan).oldCode;
+        const found = !code ? [] : players.filter((p) => sameParentCode(p.saved.parentCode, code));
+        if (stale) return;
+        if (plan !== null) { setSharedCode({ names: [], repairing: true }); if (!codeRepairResumed.current) fixSharedCode(); }
+        else setSharedCode(found.length > 1 ? { names: found.map((p) => (p.saved.name || "").trim() || "Unnamed player"), repairing: false } : null);
+      } catch (e) { if (!stale) setSharedCode(null); }
+    })();
+    return () => { stale = true; };
+  }, [playerScope, profile.parentCode, deviceProfiles]);
+  // Safe to stop at any point and run again: the plan is saved first and removed last,
+  // and parent sharing stays on hold until it's gone.
+  const runCodeRepair = async () => {
+    const put = async (key, text, shared) => {
+      if (text === null) await window.storage.delete(key, shared); else await window.storage.set(key, text, shared);
+      if ((await readRaw(key, shared)) !== text) throw new Error("not saved");
+    };
+    const players = await readPlayers();
+    let plan = await readRaw("parent-code-repair");
+    if (plan === null) {
+      const oldCode = profile.parentCode;
+      const affected = players.filter((p) => sameParentCode(p.saved.parentCode, oldCode));
+      if (affected.length < 2) return;
+      const taken = new Set(players.map((p) => String(p.saved.parentCode || "").trim().toUpperCase()));
+      const codes = {};
+      for (const p of affected) { codes[p.id] = newParentCode(taken); taken.add(codes[p.id]); }
+      const emails = affected.flatMap((p) => [p.saved.parentEmail, ...(p.saved.additionalParentEmails || []), ...(p.saved.removedParentEmails || [])]).map(cleanEmail).filter(Boolean);
+      plan = { oldCode, codes, emails: [...new Set(emails)] };
+      await put("parent-code-repair", JSON.stringify(plan));
+    } else plan = JSON.parse(plan);
+    for (const p of players) {
+      if (plan.codes[p.id] && sameParentCode(p.saved.parentCode, plan.oldCode)) await put(p.key, JSON.stringify({ ...p.saved, parentCode: plan.codes[p.id] }));
+    }
+    // Clear only cards made under the old shared code. Each player is shared again under their own.
+    for (const email of plan.emails) {
+      const key = `parent-share-email:${email}`;
+      const raw = await readRaw(key, true);
+      if (raw === null) continue;
+      let list;
+      try { list = JSON.parse(raw); } catch (e) { continue; } // damaged: left as it is
+      if (!Array.isArray(list)) continue;
+      const next = list.filter((x) => !(x && typeof x === "object" && sameParentCode(x.code, plan.oldCode)));
+      if (next.length !== list.length) await put(key, JSON.stringify(next), true);
+    }
+    await put(`parent-share:${plan.oldCode}`, null, true);
+    await put("parent-code-repair", null);
+  };
+  const fixSharedCode = async () => {
+    if (codeRepairBusy.current) return;
+    codeRepairBusy.current = true;
+    codeRepairResumed.current = true;
+    setCodeRepair("working");
+    saveTurn.current++; // anything waiting to be shared was built with the old code
+    // Takes its turn behind profile edits and parent sharing, and makes both wait for it.
+    const step = Promise.all([profileWrites.current, shareWrites.current]).then(runCodeRepair).then(() => true, () => false);
+    profileWrites.current = step;
+    shareWrites.current = step;
+    const fixed = await step;
+    codeRepairBusy.current = false;
+    saveTurn.current++;
+    setCodeRepair(fixed ? "done" : "stuck");
+    setPlayerLoadTry((n) => n + 1); // reload this player from what's stored now
+  };
 
   const [showPrivacySection, setShowPrivacySection] = useState(false);
   const [showLinkedAccounts, setShowLinkedAccounts] = useState(false);
@@ -10546,6 +10648,21 @@ function App() {
               , React.createElement('div', { className: "player-header-top-row",}
                 , React.createElement('div', { className: "player-greeting",}
                   , (() => { const h = new Date().getHours(); return h < 12 ? "Good morning" : h < 18 ? "Good afternoon" : "Good evening"; })(), profile.name ? `, ${profile.name.split(" ")[0]}` : ""
+                )
+              )
+
+              , (sharedCode || codeRepair === "done") && (
+                React.createElement('div', { className: "card", role: "status", style: { margin: "0 0 14px", textAlign: "left" },}
+                  , codeRepair === "done" && !sharedCode ? (
+                    React.createElement('div', { className: "lock-note",}, "Fixed. Each player has their own parent code now, and all practice history was kept. Check that each player's details and parent emails are right.")
+                  ) : (
+                    React.createElement(React.Fragment, null
+                      , React.createElement('div', { className: "lock-note", style: { marginBottom: 10, overflowWrap: "anywhere" },}
+                        , sharedCode && sharedCode.repairing ? "Finishing the parent code fix." : `${sharedCode ? sharedCode.names.join(" and ") : "Two players"} share one parent code, so parent updates are paused. This gives each player their own code. Practice history stays the same. The old code stops working.`)
+                      , codeRepair === "stuck" && React.createElement('div', { className: "error-text", role: "alert", style: { marginBottom: 10 },}, "That didn't finish. No practice history was changed. Please try again.")
+                      , React.createElement('button', { className: "small-btn add", style: { minHeight: 44 }, disabled: codeRepair === "working", onClick: fixSharedCode,}, codeRepair === "working" ? "Fixing…" : codeRepair === "stuck" ? "Try Again" : "Give Each Their Own Code")
+                    )
+                  )
                 )
               )
 
