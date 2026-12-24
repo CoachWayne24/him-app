@@ -1936,6 +1936,16 @@ function CalendarUpload({ events, disabled, onAdd }) {
   );
 }
 
+// Yes/no totals for a team's events, or null if they can't be read. Never who answered what.
+async function readRsvpTotals(teamId) {
+  try {
+    const { data, error } = await sb.rpc("him_rsvp_counts", { _team_id: teamId });
+    const whole = (n) => Number.isSafeInteger(n) && n >= 0;
+    if (error || !Array.isArray(data) || !data.every((r) => r && r.event_id && whole(Number(r.yes)) && whole(Number(r.no)))) return null;
+    return Object.fromEntries(data.map((r) => [r.event_id, { yes: Number(r.yes), no: Number(r.no) }]));
+  } catch (e) { return null; }
+}
+
 function GroupsHub({ session, onSignOut, initialView }) {
   const [groupsView, setGroupsView] = useState(initialView === "parentview" ? "parentview" : "profile"); // "profile" | "chats" | "parentview"
   const [showParentView, setShowParentView] = useState(false);
@@ -1960,7 +1970,6 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const [cloneNewSeason, setCloneNewSeason] = useState("");
   const [cloning, setCloning] = useState(false);
   const [joinCode, setJoinCode] = useState("");
-  const [joinRole, setJoinRole] = useState("parent");
   const [joinPlayerName, setJoinPlayerName] = useState("");
   const [joinPreview, setJoinPreview] = useState(null);
   const [joinErr, setJoinErr] = useState("");
@@ -2080,18 +2089,18 @@ function GroupsHub({ session, onSignOut, initialView }) {
         evRows = ev.data;
         status = "ok";
         const ids = evRows.map((e) => e.id);
-        const rs = ids.length ? await sb.from("event_rsvps").select("event_id, user_id, response", { count: "exact" }).in("event_id", ids) : { data: [], count: 0 };
+        evRows.forEach((e) => { map[e.id] = { yes: null, no: null, mine: null }; });
+        // Your own answers, and only totals for everyone else's.
+        const [mine, totals] = ids.length ? await Promise.all([
+          sb.from("event_rsvps").select("event_id, user_id, response", { count: "exact" }).eq("user_id", userId).in("event_id", ids),
+          readRsvpTotals(teamId),
+        ]) : [{ data: [], count: 0 }, {}];
         if (turn !== scheduleTurn.current) return;
-        if (refused(rs)) status = "denied";
-        else if (!complete(rs)) status = "partial";
+        if (refused(mine)) status = "denied";
+        else if (!complete(mine) || !mine.data.every((r) => r.user_id === userId)) status = "partial";
         else {
-          evRows.forEach((e) => { map[e.id] = { yes: 0, no: 0, mine: null }; });
-          rs.data.forEach((r) => {
-            if (!map[r.event_id]) return;
-            if (r.response === "yes") map[r.event_id].yes += 1;
-            else if (r.response === "no") map[r.event_id].no += 1;
-            if (r.user_id === userId) map[r.event_id].mine = r.response;
-          });
+          mine.data.forEach((r) => { if (map[r.event_id]) map[r.event_id].mine = r.response; });
+          if (totals) ids.forEach((id) => { const t = totals[id] || { yes: 0, no: 0 }; map[id].yes = t.yes; map[id].no = t.no; });
         }
       }
     } catch (e) { status = evRows ? "partial" : "error"; }
@@ -2491,7 +2500,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
     if (!joinPreview) return;
     setBusy(true);
     try {
-      const { error } = await sb.from("team_members").insert({ team_id: joinPreview.id, user_id: userId, role: joinRole, player_name: joinRole === "parent" ? joinPlayerName.trim() || null : null });
+      const { error } = await sb.from("team_members").insert({ team_id: joinPreview.id, user_id: userId, role: "parent", player_name: joinPlayerName.trim() || null });
       if (error) throw error;
       setJoinCode(""); setJoinPreview(null); setShowJoinTeam(false); setJoinPlayerName("");
       await loadTeams();
@@ -2985,18 +2994,10 @@ function GroupsHub({ session, onSignOut, initialView }) {
               React.createElement('div', null
                 , React.createElement('div', { className: "lock-note", style: { marginBottom: 10 },}, "Found: " , React.createElement('b', { style: { color: "#F1EDE4" },}, joinPreview.name), " (" , joinPreview.sport, ")")
                 , React.createElement('div', { className: "field",}
-                  , React.createElement('label', { className: "field-label",}, "I am joining as"   )
-                  , React.createElement('div', { className: "chip-row",}
-                    , React.createElement('button', { className: `chip ${joinRole === "parent" ? "active" : ""}`, onClick: () => setJoinRole("parent"),}, "Parent / Guardian"  )
-                    , React.createElement('button', { className: `chip ${joinRole === "coach" ? "active" : ""}`, onClick: () => setJoinRole("coach"),}, "Coach")
-                  )
-                )
-                , joinRole === "parent" && (
-                  React.createElement('div', { className: "field",}
                     , React.createElement('label', { className: "field-label",}, "Your Player's Name (shown on the team leaderboard)"       )
                     , React.createElement('input', { className: "text-input", value: joinPlayerName, onChange: (e) => setJoinPlayerName(e.target.value), placeholder: "e.g. Jayden" ,} )
                   )
-                )
+                , React.createElement('div', { className: "lock-note", style: { margin: "0 0 12px" },}, "Helping coach this team? Join first, then ask the team's coach to make you a coach.")
                 , React.createElement('button', { className: "generate-btn", disabled: busy, onClick: confirmJoin,}, busy ? "Joining…" : `Join ${joinPreview.name}`)
               )
             )
@@ -3120,7 +3121,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
           , scheduleHere === "loading" && React.createElement('div', { className: "loading-row",}, "Loading events…" )
           , ["error", "partial", "denied"].includes(scheduleHere) && (
             React.createElement('div', { className: "lock-note", role: "status", style: { marginTop: 10 },}
-              , scheduleHere === "denied" ? "Your access to this team couldn't be confirmed." : scheduleHere === "partial" ? "RSVP counts couldn't be loaded." : upcomingEvents.length ? "Couldn't refresh the schedule. It may be out of date." : "Couldn't load the schedule."
+              , scheduleHere === "denied" ? "Your access to this team couldn't be confirmed." : scheduleHere === "partial" ? "Your answers couldn't be loaded." : upcomingEvents.length ? "Couldn't refresh the schedule. It may be out of date." : "Couldn't load the schedule."
               , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: loadEvents,}, "Try Again")
             )
           )
@@ -3128,7 +3129,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
           , React.createElement('div', { className: "event-list",}
             , upcomingEvents.map((ev) => {
-              const rsvp = rsvpMap[ev.id] || { yes: "–", no: "–", mine: null };
+              const rsvp = rsvpMap[ev.id] || { yes: null, no: null, mine: null };
               const saving = rsvpSave[`${userId}:${ev.id}`] || {};
               return (
                 React.createElement('div', { key: ev.id, className: "event-row",}
@@ -3143,8 +3144,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
                     , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", title: "Delete event" , "aria-label": `Delete ${ev.title}`, onClick: () => { setDeleteNote(""); setDeletingEventId(ev.id); },}, "×")
                   )
                   , React.createElement('div', { className: "event-rsvp-row",}
-                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes, ")")
-                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no, ")")
+                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes === null ? "–" : rsvp.yes, ")")
+                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no === null ? "–" : rsvp.no, ")")
                   )
                   , (saving.saving || saving.note) && React.createElement('div', { className: saving.note ? "error-text" : "lock-note", role: "status", style: { marginTop: 6 },}, saving.note || "Saving…")
                   , deletingEventId === ev.id && (
@@ -6626,10 +6627,10 @@ function App() {
         if (nextEvent) {
           const hoursAway = (new Date(nextEvent.start_time) - new Date()) / (1000 * 60 * 60);
           if (hoursAway <= 48) {
-            const { data: rsvpRows } = await sb.from("event_rsvps").select("response").eq("event_id", nextEvent.id);
-            const responded = (rsvpRows || []).length;
-            const noCount = (rsvpRows || []).filter((r) => r.response === "no").length;
-            const notResponded = Math.max((rosterRes.count || 0) - responded, 0);
+            const totals = await readRsvpTotals(activeCoachTeamId);
+            const answers = totals && (totals[nextEvent.id] || { yes: 0, no: 0 });
+            const noCount = answers ? answers.no : 0;
+            const notResponded = answers ? Math.max((rosterRes.count || 0) - answers.yes - answers.no, 0) : 0;
             if (notResponded > 0 || noCount > 0) {
               huddleSchedule = { event: nextEvent, notResponded, noCount };
             }
