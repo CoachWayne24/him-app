@@ -5355,6 +5355,11 @@ async function readRaw(key, shared) {
   catch (e) { if (e && e.code === "HIM_STORAGE_KEY_MISSING") return null; throw e; }
 }
 
+// Only a complete-looking address may get a parent record, never a half-typed one.
+function isCompleteEmail(email) {
+  return email.length <= 254 && /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)*\.[^\s@.]{2,}$/.test(email);
+}
+
 const DEFAULT_PROGRAM = { week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 };
 
 function App() {
@@ -6699,12 +6704,17 @@ function App() {
       const allEmails = [profile.parentEmail, ...(profile.additionalParentEmails || [])]
         .filter((e) => e && e.trim())
         .map((e) => e.trim().toLowerCase());
-      for (const email of [...new Set(allEmails)]) {
+      for (const email of [...new Set(allEmails)].filter(isCompleteEmail)) {
         const emailKey = `parent-share-email:${email}`;
         await share(async () => {
-          const existing = await window.storage.get(emailKey, true);
-          const list = existing && existing.value ? JSON.parse(existing.value) : [];
-          const next = [snapshot, ...list.filter((p) => p.code !== profile.parentCode)];
+          // No record yet means this is the first player for this parent. Any other problem
+          // (denied, damaged, or this player listed twice) stops here and changes nothing.
+          const raw = await readRaw(emailKey, true);
+          const list = raw === null ? [] : JSON.parse(raw);
+          if (!Array.isArray(list)) return;
+          const isThisPlayer = (p) => !!p && typeof p === "object" && sameCode(p.code);
+          if (list.filter(isThisPlayer).length > 1) return;
+          const next = [snapshot, ...list.filter((p) => !isThisPlayer(p))]; // everyone else kept exactly
           if (current()) await window.storage.set(emailKey, JSON.stringify(next), true);
         });
       }
