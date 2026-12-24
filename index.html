@@ -1780,6 +1780,7 @@ function calendarGuard(source){
     stack.push(kind);
     if(stack.length===2&&kind==="VEVENT"){event={uid:null,uidCount:0,uidValues:[],zones:[],status:null,statusCount:0,reason:null};}
     if(stack.length===2&&kind==="VTIMEZONE")zone={ids:[],blocks:[]};
+    if(stack.length===3&&zone)zone.blocks.push({});
    }else{
     if(stack.at(-1)!==kind)throw Error("Mismatched calendar block");
     if(stack.length===2&&kind==="VEVENT"){events.push(event);event=null;}
@@ -1794,7 +1795,7 @@ function calendarGuard(source){
   if(!stack.length)throw Error("Content outside calendar");
   if(stack.length===1&&key==="METHOD")method.push(value.trim().toUpperCase());
   if(stack.length===1&&key==="VERSION")versions.push(value.trim());
-  if(zone&&stack.length===3&&zone.blocks.length&&["DTSTART","TZOFFSETFROM","TZOFFSETTO","RRULE","RDATE"].includes(key))(zone.blocks[zone.blocks.length-1][key]||=[]).push(value.trim());
+  if(zone&&stack.length===3&&zone.blocks.length&&["DTSTART","TZOFFSETFROM","TZOFFSETTO","RRULE","RDATE"].includes(key)){const block=zone.blocks[zone.blocks.length-1];block[key]=(block[key]||[]).concat(value.trim());}
   if(zone&&stack.length===2&&key==="TZID")zone.ids.push(value.trim());
   if(event&&stack.length===2){
    if(key==="UID"){event.uidCount++;event.uid=value.trim();event.uidValues.push(event.uid);if(raw.toUpperCase()!=="UID")event.reason="Unsupported UID parameters";}
@@ -1832,8 +1833,48 @@ function zoneOffset(zone, iso) {
   const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: zone, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric", second: "numeric" }).formatToParts(ms).map((x) => [x.type, Number(x.value)]));
   return Math.round((Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - ms) / 60000);
 }
-// status: "ready" | "similar" (looks like one already there) | "duplicate" | "past" | "held"
-function calendarRows(source, events) {
+// The offset (minutes) a file's own zone rules give at one moment, or null if they can't be followed for certain.
+function fileZoneOffset(blocks, iso) {
+  const at = Date.parse(iso), year = new Date(at).getUTCFullYear();
+  const minutes = (v) => { const m = /^([+-])(\d{2})(\d{2})$/.exec(v || ""); return m && +m[2] < 15 && +m[3] < 60 ? (m[1] === "-" ? -1 : 1) * (+m[2] * 60 + +m[3]) : null; };
+  const local = (v) => { const m = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})$/.exec(v || ""); return m ? Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +m[6]) : null; };
+  const days = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
+  const changes = [];
+  for (const b of blocks) {
+    if (["DTSTART", "TZOFFSETFROM", "TZOFFSETTO"].some((k) => (b[k] || []).length !== 1) || (b.RRULE || []).length > 1) return null;
+    const start = local(b.DTSTART[0]), from = minutes(b.TZOFFSETFROM[0]), to = minutes(b.TZOFFSETTO[0]);
+    if (start === null || from === null || to === null) return null;
+    const starts = [start];
+    for (const v of (b.RDATE || []).flatMap((x) => x.split(","))) { const t = local(v); if (t === null) return null; starts.push(t); }
+    if (b.RRULE) {
+      const rule = Object.fromEntries(b.RRULE[0].toUpperCase().split(";").map((x) => x.split("=")));
+      const day = /^(-?[1-5])(SU|MO|TU|WE|TH|FR|SA)$/.exec(rule.BYDAY || ""), month = /^\d{1,2}$/.test(rule.BYMONTH || "") ? +rule.BYMONTH : 0;
+      if (rule.FREQ !== "YEARLY" || (rule.INTERVAL && rule.INTERVAL !== "1") || !day || month < 1 || month > 12
+        || Object.keys(rule).some((k) => !["FREQ", "INTERVAL", "BYDAY", "BYMONTH", "UNTIL", "WKST"].includes(k))) return null;
+      let until = Infinity;
+      if (rule.UNTIL) { const u = local(rule.UNTIL.replace(/Z$/, "")); if (u === null) return null; until = /Z$/.test(rule.UNTIL) ? u : u - from * 60000; }
+      const clock = ((start % 86400000) + 86400000) % 86400000;
+      for (const y of [year - 1, year, year + 1]) {
+        const want = days.indexOf(day[2]), n = +day[1];
+        let d;
+        if (n > 0) d = 1 + ((want - new Date(Date.UTC(y, month - 1, 1)).getUTCDay() + 7) % 7) + (n - 1) * 7;
+        else { const last = new Date(Date.UTC(y, month, 0)); d = last.getUTCDate() - ((last.getUTCDay() - want + 7) % 7) + (n + 1) * 7; }
+        const t = Date.UTC(y, month - 1, d) + clock;
+        if (new Date(t).getUTCMonth() !== month - 1) continue;
+        if (t > start && t - from * 60000 <= until) starts.push(t);
+      }
+    }
+    for (const t of new Set(starts)) changes.push({ at: t - from * 60000, from, to });
+  }
+  changes.sort((a, b) => a.at - b.at);
+  const before = changes.filter((c) => c.at <= at);
+  if (!before.length) return null;
+  const last = before[before.length - 1];
+  if (before.some((c) => c !== last && c.at === last.at && c.to !== last.to)) return null;
+  return last.to;
+}
+// status: "ready" | "changed" (added from this file before, now different) | "similar" (looks like one already there) | "duplicate" | "past" | "held"
+function calendarRows(source, events, imported) {
   const { events: meta, zones } = calendarGuard(source);
   const flat = source.replace(/\r\n?/g, "\n").replace(/\n[ \t]/g, "");
   const named = flat.replace(/^((?:DTSTART|DTEND)[^:\n]*;TZID=)("?)([^":;\n]+)\2/gim, (_, head, q, z) => head + zoneName(z));
@@ -1853,25 +1894,25 @@ function calendarRows(source, events) {
     if (e.title.length > 200 || e.loc.length > 300) return held("Title or location is too long");
     // The file's own zone rules must agree with the real zone at this event's time.
     for (const z of m.zones) {
-      const offsets = zones.get(z);
-      if (!offsets) continue;
-      const min = zoneOffset(zoneName(z), e.start), abs = Math.abs(min);
-      const text = `${min < 0 ? "-" : "+"}${String(Math.floor(abs / 60)).padStart(2, "0")}${String(abs % 60).padStart(2, "0")}`;
-      if (!offsets.has(text)) return held("The file's time zone doesn't match the real one");
+      const blocks = zones.get(z);
+      if (blocks && fileZoneOffset(blocks, e.start) !== zoneOffset(zoneName(z), e.start)) return held("The file's time zone doesn't match the real one");
     }
-    const row = { title: e.title, start: e.start, place: e.loc.trim() };
+    const row = { uid: m.uidValues[0] || "", title: e.title, start: e.start, place: e.loc.trim() };
     const at = Date.parse(e.start), t = plain(e.title), day = new Date(at).toDateString();
     if (at < Date.now() - 3 * 60 * 60 * 1000) return { ...row, status: "past", why: "Already over" };
     const same = known.filter((k) => k.title === t);
     let status = "ready", why = "";
     if (same.some((k) => k.at === at && k.place === plain(e.loc))) { status = "duplicate"; why = "Already on the schedule"; }
+    else if (row.uid && imported[row.uid]) { status = "changed"; why = `Different from when you added it (${imported[row.uid]}). Adding it won't remove the old one`; }
     else if (same.some((k) => new Date(k.at).toDateString() === day)) { status = "similar"; why = "Looks like one already on the schedule that day"; }
     known.push({ title: t, at, place: plain(e.loc) });
     return { ...row, status, why };
   });
 }
-function CalendarUpload({ events, disabled, onAdd }) {
-  const [file, setFile] = useState(null); // { name, rows }
+function CalendarUpload({ events, store, disabled, onRefresh, onAdd }) {
+  const [file, setFile] = useState(null); // { name, text, rows }
+  const readImported = async () => { const raw = await readRaw(store); const v = raw === null ? {} : JSON.parse(raw); if (!v || typeof v !== "object" || Array.isArray(v)) throw new Error("damaged"); return v; };
+  const when = (r) => `${r.title}, ${new Date(r.start).toLocaleString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`;
   const [picked, setPicked] = useState(new Set());
   const [type, setType] = useState("other");
   const [note, setNote] = useState("");
@@ -1884,20 +1925,32 @@ function CalendarUpload({ events, disabled, onAdd }) {
     try {
       if (f.size > 1000000) throw { plain: "That file is too big. Use an .ics file up to 1 MB." };
       const text = new TextDecoder("utf-8", { fatal: true }).decode(await f.arrayBuffer());
-      const rows = calendarRows(text, events);
+      const rows = calendarRows(text, events, await readImported());
       if (mine !== turn.current) return;
       if (rows.length === 0) throw { plain: "No events were found in that file." };
       if (rows.length > 200) throw { plain: "That file has more than 200 events. Export a shorter date range." };
-      setFile({ name: f.name, rows });
+      setFile({ name: f.name, text, rows });
       setPicked(new Set(rows.flatMap((r, i) => (r.status === "ready" ? [i] : []))));
     } catch (e) { if (mine === turn.current) setNote(e.plain || "That file couldn't be read as a calendar. Nothing was added."); }
   };
   const add = async () => {
     setWorking(true); setNote("");
-    const chosen = file.rows.filter((r, i) => picked.has(i));
+    // Compare with the schedule as it is right now, not as it was when the file was opened.
+    const now = await onRefresh();
+    let rows, imported;
+    try { imported = await readImported(); rows = now && calendarRows(file.text, now, imported); } catch (e) {}
+    if (!rows) { setWorking(false); setNote("The current schedule couldn't be checked, so nothing was added. Please try again."); return; }
+    if (rows.some((r, i) => r.status !== file.rows[i].status)) {
+      setFile({ ...file, rows });
+      setPicked(new Set([...picked].filter((i) => rows[i].status === file.rows[i].status)));
+      setWorking(false); setNote("The schedule changed. Check the list, then add again."); return;
+    }
+    const chosen = rows.filter((r, i) => picked.has(i));
     const problem = await onAdd(chosen.map((r) => ({ title: r.title.trim(), event_type: type, start_time: r.start, location: r.place || null })));
     setWorking(false);
     if (problem) { setNote(problem); return; }
+    chosen.forEach((r) => { if (r.uid) imported[r.uid] = when(r); });
+    try { await window.storage.set(store, JSON.stringify(imported)); } catch (e) {}
     setFile(null);
     setNote(`Added ${chosen.length} event${chosen.length === 1 ? "" : "s"}.`);
   };
@@ -1911,7 +1964,7 @@ function CalendarUpload({ events, disabled, onAdd }) {
         React.createElement('div', { style: { marginTop: 10 },}
           , React.createElement('div', { className: "lock-note", style: { marginBottom: 8, overflowWrap: "anywhere" },}, `${file.name}. Nothing is added until you confirm. Times are shown in your time zone, so check them first.`)
           , file.rows.map((r, i) => {
-            const can = r.status === "ready" || r.status === "similar";
+            const can = ["ready", "similar", "changed"].includes(r.status);
             return React.createElement('label', { key: i, className: "event-row", style: { display: "flex", gap: 10, alignItems: "flex-start", minHeight: 44, overflowWrap: "anywhere", opacity: can ? 1 : 0.6 },}
               , React.createElement('input', { type: "checkbox", checked: picked.has(i), disabled: !can || working, onChange: () => toggle(i), style: { width: 20, height: 20, flexShrink: 0 },} )
               , React.createElement('span', { style: { minWidth: 0 },}
@@ -3084,7 +3137,14 @@ function GroupsHub({ session, onSignOut, initialView }) {
             )
           )
           , showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
-            React.createElement(CalendarUpload, { key: scheduleScope, events: upcomingEvents, disabled: busy || scheduleHere !== "ok",
+            React.createElement(CalendarUpload, { key: `${scheduleScope}:${visit}`, events: upcomingEvents, store: `calendar-imports:${userId}:${activeTeamId}`, disabled: busy || scheduleHere !== "ok",
+              onRefresh: async () => {
+                const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+                try {
+                  const r = await sb.from("team_events").select("*", { count: "exact" }).eq("team_id", activeTeamId).gte("start_time", since);
+                  return !r.error && Array.isArray(r.data) && r.count === r.data.length ? r.data : null;
+                } catch (e) { return null; }
+              },
               onAdd: async (rows) => {
                 setBusy(true);
                 const saved = await saveEvents(rows.map((r) => ({ team_id: activeTeamId, title: r.title, event_type: r.event_type, start_time: r.start_time, location: r.location, created_by: userId })));
