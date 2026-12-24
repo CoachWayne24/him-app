@@ -1779,13 +1779,13 @@ function calendarGuard(source){
     else throw Error("Unsupported nested calendar block");
     stack.push(kind);
     if(stack.length===2&&kind==="VEVENT"){event={uid:null,uidCount:0,uidValues:[],zones:[],status:null,statusCount:0,reason:null};}
-    if(stack.length===2&&kind==="VTIMEZONE")zone={ids:[],offsets:new Set()};
+    if(stack.length===2&&kind==="VTIMEZONE")zone={ids:[],blocks:[]};
    }else{
     if(stack.at(-1)!==kind)throw Error("Mismatched calendar block");
     if(stack.length===2&&kind==="VEVENT"){events.push(event);event=null;}
     if(stack.length===2&&kind==="VTIMEZONE"){
       if(zone.ids.length!==1||!zone.ids[0]||zones.has(zone.ids[0].toLowerCase()))throw Error("Ambiguous embedded time zone");
-      zones.set(zone.ids[0].toLowerCase(),zone.offsets);zone=null;
+      zones.set(zone.ids[0].toLowerCase(),zone.blocks);zone=null;
     }
     stack.pop();if(!stack.length)closed=true;
    }
@@ -1794,7 +1794,7 @@ function calendarGuard(source){
   if(!stack.length)throw Error("Content outside calendar");
   if(stack.length===1&&key==="METHOD")method.push(value.trim().toUpperCase());
   if(stack.length===1&&key==="VERSION")versions.push(value.trim());
-  if(zone&&stack.length===3&&key==="TZOFFSETTO")zone.offsets.add(value.trim());
+  if(zone&&stack.length===3&&zone.blocks.length&&["DTSTART","TZOFFSETFROM","TZOFFSETTO","RRULE","RDATE"].includes(key))(zone.blocks[zone.blocks.length-1][key]||=[]).push(value.trim());
   if(zone&&stack.length===2&&key==="TZID")zone.ids.push(value.trim());
   if(event&&stack.length===2){
    if(key==="UID"){event.uidCount++;event.uid=value.trim();event.uidValues.push(event.uid);if(raw.toUpperCase()!=="UID")event.reason="Unsupported UID parameters";}
