@@ -1760,7 +1760,12 @@ function GroupsHub({ session, onSignOut, initialView }) {
   }, [userId]);
 
   const [events, setEvents] = useState([]);
-  const [eventsLoaded, setEventsLoaded] = useState(false);
+  const [scheduleRead, setScheduleRead] = useState({ teamId: null, status: "loading" }); // "loading" | "ok" | "partial" | "error"
+  const scheduleTurn = useRef(0); // only the newest read may show its result
+  const [rsvpSave, setRsvpSave] = useState({}); // eventId -> { saving, note }
+  const [deletingEventId, setDeletingEventId] = useState(null); // asking before a delete
+  const [deleteNote, setDeleteNote] = useState("");
+  const newEventIds = useRef(new Map()); // same event details -> same id, so trying again can't add it twice
   const [rsvpMap, setRsvpMap] = useState({}); // eventId -> { yes, no, mine }
   const [showNewEvent, setShowNewEvent] = useState(false);
   const [showBulkEvents, setShowBulkEvents] = useState(false);
@@ -1812,23 +1817,47 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
   /* -------- team events + RSVPs (availability / headcount) -------- */
   const loadEvents = useCallback(async () => {
-    if (!activeTeamId) { setEvents([]); setRsvpMap({}); setEventsLoaded(true); return; }
-    setEventsLoaded(false);
-    const { data: evRows } = await sb.from("team_events").select("*").eq("team_id", activeTeamId).order("start_time");
-    const ids = (evRows || []).map((e) => e.id);
-    const { data: rsvpRows } = ids.length ? await sb.from("event_rsvps").select("event_id, user_id, response").in("event_id", ids) : { data: [] };
-    const map = {};
-    (evRows || []).forEach((e) => { map[e.id] = { yes: 0, no: 0, mine: null }; });
-    (rsvpRows || []).forEach((r) => {
-      if (!map[r.event_id]) return;
-      if (r.response === "yes") map[r.event_id].yes += 1;
-      else map[r.event_id].no += 1;
-      if (r.user_id === userId) map[r.event_id].mine = r.response;
-    });
-    setEvents(evRows || []);
-    setRsvpMap(map);
-    setEventsLoaded(true);
+    const turn = ++scheduleTurn.current;
+    const teamId = activeTeamId;
+    if (!teamId) { setEvents([]); setRsvpMap({}); setScheduleRead({ teamId: null, status: "ok" }); return; }
+    // A different team's events are never left on screen. The same team's stay while refreshing.
+    setScheduleRead((prev) => (prev.teamId === teamId ? prev : { teamId, status: "loading" }));
+    let status = "error", evRows = null, map = {};
+    try {
+      // Only events still shown (from 3 hours ago). Asking for a whole season's answers can hit the
+      // server's row limit and quietly give wrong counts.
+      const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+      const ev = await sb.from("team_events").select("*").eq("team_id", teamId).gte("start_time", since).order("start_time");
+      if (turn !== scheduleTurn.current) return;
+      if (!ev.error && Array.isArray(ev.data)) {
+        evRows = ev.data;
+        status = "ok";
+        const ids = evRows.map((e) => e.id);
+        const rs = ids.length ? await sb.from("event_rsvps").select("event_id, user_id, response").in("event_id", ids) : { data: [] };
+        if (turn !== scheduleTurn.current) return;
+        if (rs.error || !Array.isArray(rs.data)) status = "partial";
+        else {
+          evRows.forEach((e) => { map[e.id] = { yes: 0, no: 0, mine: null }; });
+          rs.data.forEach((r) => {
+            if (!map[r.event_id]) return;
+            if (r.response === "yes") map[r.event_id].yes += 1;
+            else if (r.response === "no") map[r.event_id].no += 1;
+            if (r.user_id === userId) map[r.event_id].mine = r.response;
+          });
+        }
+      }
+    } catch (e) { status = evRows ? "partial" : "error"; }
+    if (turn !== scheduleTurn.current) return;
+    if (evRows) { setEvents(evRows); if (status === "ok") setRsvpMap(map); }
+    setScheduleRead({ teamId, status });
   }, [activeTeamId, userId]);
+  // Also look again when the page comes back into view.
+  useEffect(() => {
+    const again = () => { if (document.visibilityState === "visible") loadEvents(); };
+    window.addEventListener("focus", again);
+    document.addEventListener("visibilitychange", again);
+    return () => { window.removeEventListener("focus", again); document.removeEventListener("visibilitychange", again); };
+  }, [loadEvents]);
 
   useEffect(() => { loadEvents(); }, [loadEvents]);
 
@@ -1841,16 +1870,39 @@ function GroupsHub({ session, onSignOut, initialView }) {
     return () => { sb.removeChannel(channel); };
   }, [activeTeamId, loadEvents]);
 
+  // Saves events with ids chosen here, then checks which ones are really there.
+  // "saved" | "failed" | "unknown". Trying again uses the same ids, so nothing is added twice.
+  const saveEvents = async (rows) => {
+    const seen = {};
+    const keys = rows.map((r) => { const k = JSON.stringify(r); seen[k] = (seen[k] || 0) + 1; return `${k}#${seen[k]}`; });
+    const withIds = rows.map((r, i) => {
+      if (!newEventIds.current.has(keys[i])) newEventIds.current.set(keys[i], newRowId());
+      return { id: newEventIds.current.get(keys[i]), ...r };
+    });
+    let failure = null;
+    try { failure = (await sb.from("team_events").insert(withIds)).error; } catch (e) { failure = e; }
+    if (failure) {
+      try {
+        const check = await sb.from("team_events").select("id").eq("team_id", activeTeamId).in("id", withIds.map((r) => r.id));
+        if (check.error || !Array.isArray(check.data)) return { result: "unknown" };
+        if (check.data.length !== withIds.length) return { result: "failed", message: failure.message };
+      } catch (e) { return { result: "unknown" }; }
+    }
+    keys.forEach((k) => newEventIds.current.delete(k));
+    return { result: "saved" };
+  };
+  const eventProblem = (r) => (r.result === "unknown" ? "We couldn't confirm whether that saved. Check your connection, then tap the button again. It won't be added twice." : r.message || "That didn't save. Please try again.");
+
   const createEvent = async () => {
     if (!newEventTitle.trim() || !newEventDate || !newEventTime || !activeTeamId) return;
     setBusy(true);
     try {
       const startTime = new Date(`${newEventDate}T${newEventTime}`).toISOString();
-      const { error } = await sb.from("team_events").insert({
+      const saved = await saveEvents([{
         team_id: activeTeamId, title: newEventTitle.trim(), event_type: newEventType,
         start_time: startTime, location: newEventLocation.trim() || null, created_by: userId,
-      });
-      if (error) throw error;
+      }]);
+      if (saved.result !== "saved") { alert(eventProblem(saved)); return; }
       setNewEventTitle(""); setNewEventLocation(""); setNewEventDate(""); setNewEventTime(""); setShowNewEvent(false);
       await loadEvents();
     } catch (ex) {
@@ -1864,17 +1916,20 @@ function GroupsHub({ session, onSignOut, initialView }) {
     const validTypes = ["practice", "game", "other"];
     const rows = [];
     const errors = [];
+    const unread = [];
     lines.forEach((line, i) => {
       const parts = line.split("|").map((p) => p.trim());
       const [title, typeRaw, date, time, location] = parts;
       const type = (typeRaw || "").toLowerCase();
       if (!title || !validTypes.includes(type) || !date || !time) {
         errors.push(`Line ${i + 1}: couldn't read "${line}" — needs Title | Type | Date | Time, Type must be practice/game/other.`);
+        unread.push(line);
         return;
       }
       const startTime = new Date(`${date}T${time}`);
       if (isNaN(startTime.getTime())) {
         errors.push(`Line ${i + 1}: bad date/time — use YYYY-MM-DD and HH:MM.`);
+        unread.push(line);
         return;
       }
       rows.push({ team_id: activeTeamId, title, event_type: type, start_time: startTime.toISOString(), location: location || null, created_by: userId });
@@ -1883,9 +1938,9 @@ function GroupsHub({ session, onSignOut, initialView }) {
     if (rows.length === 0) return;
     setBusy(true);
     try {
-      const { error } = await sb.from("team_events").insert(rows);
-      if (error) throw error;
-      setBulkEventsText("");
+      const saved = await saveEvents(rows);
+      if (saved.result !== "saved") { alert(eventProblem(saved)); return; }
+      setBulkEventsText(unread.join("\n")); // keep only the lines that still need fixing
       if (errors.length === 0) setShowBulkEvents(false);
       await loadEvents();
     } catch (ex) {
@@ -1894,26 +1949,45 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const deleteEvent = async (eventId) => {
-    setBusy(true);
+    setBusy(true); setDeleteNote("");
+    let gone = null;
     try {
-      await sb.from("team_events").delete().eq("id", eventId);
-      await loadEvents();
-    } catch (ex) {
-      alert(ex.message || "Could not delete event.");
-    } finally { setBusy(false); }
-  };
-
-  const setRsvp = async (eventId, response) => {
-    try {
-      const { error } = await sb.from("event_rsvps").upsert({ event_id: eventId, user_id: userId, response, responded_at: new Date().toISOString() });
-      if (error) throw error;
-      await loadEvents();
-    } catch (ex) {
-      alert(ex.message || "Could not save your RSVP.");
+      const { data, error } = await sb.from("team_events").delete().eq("id", eventId).eq("team_id", activeTeamId).select("id");
+      gone = error ? false : (data || []).length === 1 || null;
+    } catch (e) {}
+    if (gone === null) {
+      // No clear answer. See if it's still there.
+      try {
+        const check = await sb.from("team_events").select("id").eq("id", eventId);
+        if (!check.error && Array.isArray(check.data)) gone = check.data.length === 0;
+      } catch (e) {}
     }
+    setBusy(false);
+    if (gone) setDeletingEventId(null);
+    else setDeleteNote(gone === false ? "That event wasn't deleted. Please try again." : "We couldn't confirm whether that event was deleted. Refresh to check.");
+    await loadEvents();
   };
 
-  const upcomingEvents = events.filter((e) => new Date(e.start_time) >= new Date(Date.now() - 3 * 60 * 60 * 1000));
+  // One save at a time for each event. The answer shown as saved is the one read back from the server.
+  const rsvpBusy = useRef(new Set());
+  const setRsvp = async (eventId, response) => {
+    if (rsvpBusy.current.has(eventId)) return;
+    rsvpBusy.current.add(eventId);
+    const note = (v) => setRsvpSave((prev) => ({ ...prev, [eventId]: v }));
+    note({ saving: true });
+    try { await sb.from("event_rsvps").upsert({ event_id: eventId, user_id: userId, response, responded_at: new Date().toISOString() }); } catch (e) {}
+    let stored;
+    try {
+      const check = await sb.from("event_rsvps").select("response").eq("event_id", eventId).eq("user_id", userId);
+      if (!check.error && Array.isArray(check.data)) stored = check.data.length ? check.data[0].response : null;
+    } catch (e) {}
+    rsvpBusy.current.delete(eventId);
+    note(stored === response ? {} : { note: stored === undefined ? "We couldn't confirm your answer. Check your connection and tap it again." : "Your answer didn't save. Please tap it again." });
+    await loadEvents();
+  };
+
+  const scheduleHere = scheduleRead.teamId === activeTeamId ? scheduleRead.status : "loading";
+  const upcomingEvents = events.filter((e) => e.team_id === activeTeamId && new Date(e.start_time) >= new Date(Date.now() - 3 * 60 * 60 * 1000));
 
   const [urgentBanner, setUrgentBanner] = useState(null);
   const loadUrgentBanner = useCallback(async () => {
@@ -2765,11 +2839,19 @@ function GroupsHub({ session, onSignOut, initialView }) {
             )
           )
 
-          , !eventsLoaded && React.createElement('div', { className: "loading-row",}, "Loading events…" )
+          , scheduleHere === "loading" && React.createElement('div', { className: "loading-row",}, "Loading events…" )
+          , (scheduleHere === "error" || scheduleHere === "partial") && (
+            React.createElement('div', { className: "lock-note", role: "status", style: { marginTop: 10 },}
+              , scheduleHere === "partial" ? "RSVP counts couldn't be loaded." : upcomingEvents.length ? "Couldn't refresh the schedule. It may be out of date." : "Couldn't load the schedule."
+              , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: loadEvents,}, "Try Again")
+            )
+          )
+          , scheduleHere === "ok" && upcomingEvents.length === 0 && React.createElement('div', { className: "lock-note", style: { marginTop: 10 },}, "No upcoming events.")
 
           , React.createElement('div', { className: "event-list",}
             , upcomingEvents.map((ev) => {
-              const rsvp = rsvpMap[ev.id] || { yes: 0, no: 0, mine: null };
+              const rsvp = rsvpMap[ev.id] || { yes: "–", no: "–", mine: null };
+              const saving = rsvpSave[ev.id] || {};
               return (
                 React.createElement('div', { key: ev.id, className: "event-row",}
                   , React.createElement('div', { className: "event-row-top",}
@@ -2780,11 +2862,22 @@ function GroupsHub({ session, onSignOut, initialView }) {
                         , ev.location ? ` · ${ev.location}` : ""
                       )
                     )
-                    , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", title: "Delete event" , onClick: () => deleteEvent(ev.id),}, "×")
+                    , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", title: "Delete event" , "aria-label": `Delete ${ev.title}`, onClick: () => { setDeleteNote(""); setDeletingEventId(ev.id); },}, "×")
                   )
                   , React.createElement('div', { className: "event-rsvp-row",}
-                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes, ")")
-                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no, ")")
+                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !!saving.saving, onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes, ")")
+                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !!saving.saving, onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no, ")")
+                  )
+                  , (saving.saving || saving.note) && React.createElement('div', { className: saving.note ? "error-text" : "lock-note", role: "status", style: { marginTop: 6 },}, saving.note || "Saving…")
+                  , deletingEventId === ev.id && (
+                    React.createElement('div', { style: { marginTop: 10 },}
+                      , React.createElement('div', { className: "lock-note", style: { marginBottom: 8, overflowWrap: "anywhere" },}, `Delete "${ev.title}"? Everyone's answers for it go too. This can't be undone.`)
+                      , React.createElement('div', { style: { display: "flex", gap: 8 },}
+                        , React.createElement('button', { className: "small-btn danger", style: { minHeight: 44 }, disabled: busy, onClick: () => deleteEvent(ev.id),}, busy ? "Deleting…" : "Yes, Delete")
+                        , React.createElement('button', { className: "small-btn", style: { minHeight: 44 }, disabled: busy, onClick: () => setDeletingEventId(null),}, "Keep")
+                      )
+                      , deleteNote && React.createElement('div', { className: "error-text", role: "alert",}, deleteNote)
+                    )
                   )
                 )
               );
@@ -5490,6 +5583,14 @@ function ConfirmEmailRow({ email, player, onAnswer }) {
       , problem && React.createElement('div', { className: "error-text", role: "alert",}, problem)
     )
   );
+}
+
+// A random UUID. crypto.randomUUID isn't available on iPhones before iOS 15.4.
+function newRowId() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
 const DEFAULT_PROGRAM = { week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 };
