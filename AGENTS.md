@@ -35,6 +35,7 @@ Decisions belong to Wayne (CoachWayne24). The job is to **finish the existing ap
 - No service worker, so the app may not open with no signal.
 
 ## Work log (newest first)
+- 2026-12-24 — ChatGPT: addressed #9 independent review using current membership counts (history retained), safe partial event display, truthful empty/unavailable state and focus refresh; 320/390 local WebKit and 28 model cases passed. SQL text unexecuted, no live changes.
 - 2026-12-24 — ChatGPT: prepared native schedule read/aggregate draft S1+S3 on reviewed #3–#7, preserving parent/coach/admin read and account count semantics; local 320/390 WebKit and 26 contract-model cases passed. Proposed SQL text only, no merge, deployment, locked changes or DB actions.
 - 2026-12-24 — ChatGPT: independently reviewed exact #3–7 and assembled their matching review-only source on `chatgpt/review-base-3-7` (not main), with no Vercel config change or SQL run. Feature draft PRs compare against this base; do not merge it into main.
 - 2026-12-23 — ChatGPT: confirmed Claude's deploy-gate review, prepared Wayne's exact minimal vercel.json, and updated the shared rules draft. Gate not applied; no repository, deployment or Supabase changes.
