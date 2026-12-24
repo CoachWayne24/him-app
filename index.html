@@ -1779,20 +1779,28 @@ function decodeScheduleAggregate(r,scope){
   if(d.team_id!==scope.team||d.viewer_id!==scope.user||d.role!==scope.role)return denied();
   if(d.version!==1||!Number.isSafeInteger(d.server_as_of_ms)||d.server_as_of_ms<0||d.complete!==true||!Array.isArray(d.events)||!Number.isSafeInteger(d.event_count)||d.event_count!==d.events.length)return bad();
   const ids=new Set(),events=[],rsvpMap=Object.create(null);
+  let partial=false;
   for(const e of d.events){
     if(!exactFields(e,["id","team_id","title","event_type","start_time","location","yes","no","mine","mine_revision","rsvp_proof","rsvp_proof_expires_at_ms"]))return bad();
     if(e.team_id!==scope.team)return denied();
-    if(typeof e.id!=="string"||!e.id||ids.has(e.id)||typeof e.title!=="string"||!e.title.trim()||
-      !["practice","game","other"].includes(e.event_type)||typeof e.start_time!=="string"||!Number.isFinite(Date.parse(e.start_time))||
-      !(e.location===null||typeof e.location==="string")||!Number.isSafeInteger(e.yes)||e.yes<0||
+    if(typeof e.id!=="string"||!e.id||ids.has(e.id))return bad();
+    ids.add(e.id);
+    const presentationValid=typeof e.title==="string"&&!!e.title.trim()&&
+      ["practice","game","other"].includes(e.event_type)&&typeof e.start_time==="string"&&Number.isFinite(Date.parse(e.start_time))&&
+      (e.location===null||typeof e.location==="string");
+    if(!Number.isSafeInteger(e.yes)||e.yes<0||
       !Number.isSafeInteger(e.no)||e.no<0||!Number.isSafeInteger(e.yes+e.no)||
       ![null,"yes","no"].includes(e.mine)||(e.mine==="yes"&&e.yes===0)||(e.mine==="no"&&e.no===0))return bad();
     if(!ownRsvpRevision(e.mine_revision)||(e.mine===null)!==(e.mine_revision===null)||!validProofExpiry(e.rsvp_proof,e.rsvp_proof_expires_at_ms,d.server_as_of_ms))return bad();
-    ids.add(e.id);
+    if(!presentationValid){partial=true;continue;}
     events.push({id:e.id,team_id:e.team_id,title:e.title,event_type:e.event_type,start_time:e.start_time,location:e.location});
     rsvpMap[e.id]={yes:e.yes,no:e.no,mine:e.mine,mine_revision:e.mine_revision,rsvp_proof:e.rsvp_proof,rsvp_proof_expires_at_ms:e.rsvp_proof_expires_at_ms};
   }
-  return {status:"ok",events,rsvpMap,serverAsOf:d.server_as_of_ms};
+  if(partial)for(const key of Object.keys(rsvpMap)){
+    // Read-only partial data cannot carry a usable write proof.
+    const {yes,no,mine}=rsvpMap[key];rsvpMap[key]={yes,no,mine};
+  }
+  return {status:partial?"partial":"ok",events,rsvpMap,serverAsOf:d.server_as_of_ms};
 }
 
 function useScopedTeamSchedule(sb, userId, activeTeamId, role) {
@@ -1831,13 +1839,18 @@ function useScopedTeamSchedule(sb, userId, activeTeamId, role) {
       const r=await sb.rpc("review_team_schedule_rsvp_snapshot_v1",{_team_id:activeTeamId});
       if(!still())return;
       const decoded=decodeScheduleAggregate(r,{team:activeTeamId,user:userId,role});
-      if(decoded.status!=="ok"){publish(decoded.status);return;}
+      if(!["ok","partial"].includes(decoded.status)){publish(decoded.status);return;}
       verified=await membership();if(!still())return;
       if(verified!=="ok"){publish(verified);return;}
-      publish("ok",decoded.events,decoded.rsvpMap,decoded.serverAsOf);
+      publish(decoded.status,decoded.events,decoded.rsvpMap,decoded.serverAsOf);
     }catch{publish("unavailable");}
   },[sb,userId,activeTeamId,role,scope,generation]);
-  useEffect(()=>{void loadEvents();},[loadEvents]);
+  useEffect(()=>{
+    void loadEvents();
+    const visible=()=>{if(document.visibilityState==="visible")void loadEvents();};
+    window.addEventListener("focus",visible);document.addEventListener("visibilitychange",visible);
+    return()=>{window.removeEventListener("focus",visible);document.removeEventListener("visibilitychange",visible);};
+  },[loadEvents]);
   const view = snapshot.scope===scope && snapshot.generation===generation ? snapshot : empty;
   // Check immediately before any legacy schedule action, not after an asynchronous response.
   const canAct = ()=>mounted.current && current.current.scope===scope && current.current.generation===generation && view.status==="ok" && confirmed.current?.scope===scope && confirmed.current?.generation===generation && confirmed.current?.ticket===serial.current;
@@ -3164,10 +3177,10 @@ function GroupsHub({ session, onSignOut, initialView }) {
             )
           )
 
-          , scheduleStatus !== "ok" && React.createElement('div', { className: "loading-row", role: "status" }, scheduleStatus === "loading" ? "Checking schedule…" : scheduleStatus === "denied" ? "Team access could not be confirmed." : "Schedule unavailable. Last confirmed events only.")
+          , scheduleStatus !== "ok" && React.createElement('div', { className: "loading-row", role: "status" }, scheduleStatus === "loading" ? "Checking schedule…" : scheduleStatus === "denied" ? "Team access could not be confirmed." : scheduleStatus === "partial" ? "Schedule incomplete. Some events could not be displayed. Refresh before making changes." : upcomingEvents.length ? "Schedule unavailable. Last checked events only." : "Schedule unavailable. Refresh to check again.")
           , React.createElement('button', { className:"small-btn", onClick:loadEvents }, "Refresh schedule")
           , scheduleFresh && upcomingEvents.length === 0 && React.createElement('div',{className:"lock-note"},"No upcoming events.")
-          , !scheduleFresh && upcomingEvents.length > 0 && React.createElement('div',{className:"lock-note"},"Last confirmed RSVP totals.")
+          , !scheduleFresh && scheduleStatus!=="partial" && upcomingEvents.length > 0 && React.createElement('div',{className:"lock-note"},"Last confirmed RSVP totals.")
 
           , React.createElement('div', { className: "event-list",}
             , upcomingEvents.map((ev) => {
