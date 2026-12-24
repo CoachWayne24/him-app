@@ -5469,6 +5469,29 @@ function newParentCode(taken) {
   }
 }
 
+function ConfirmEmailRow({ email, player, onAnswer }) {
+  const [busy, setBusy] = useState(false);
+  const [problem, setProblem] = useState("");
+  const answer = async (yes) => {
+    if (busy) return;
+    setBusy(true); setProblem("");
+    const result = await onAnswer(email, yes);
+    setBusy(false);
+    if (result !== "saved") setProblem(result === "unknown" ? "We couldn't confirm whether that saved. Please try again." : "That didn't save. Please try again.");
+  };
+  const tap = { minHeight: 44 };
+  return (
+    React.createElement('div', { style: { marginTop: 12 },}
+      , React.createElement('div', { className: "lock-note", style: { marginBottom: 8, overflowWrap: "anywhere" },}, "Should ", React.createElement('b', { style: { color: "#F1EDE4" },}, email), ` see ${player}'s progress?`)
+      , React.createElement('div', { style: { display: "flex", gap: 8 },}
+        , React.createElement('button', { className: "small-btn add", style: tap, disabled: busy, onClick: () => answer(true),}, busy ? "Saving…" : "Yes")
+        , React.createElement('button', { className: "small-btn", style: tap, disabled: busy, onClick: () => answer(false),}, "No")
+      )
+      , problem && React.createElement('div', { className: "error-text", role: "alert",}, problem)
+    )
+  );
+}
+
 const DEFAULT_PROGRAM = { week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 };
 
 function App() {
@@ -6754,16 +6777,29 @@ function App() {
   // Saved with the removal itself, so an interrupted cleanup is finished next time.
   const removedEmails = profile.removedParentEmails || [];
   const noLongerRemoved = (p, email) => ((p.removedParentEmails || []).includes(email) ? { removedParentEmails: p.removedParentEmails.filter((e) => e !== email) } : {});
+  // emailsToConfirm: addresses this player had while sharing a code with another player. They may
+  // have been copied from that player, so nothing goes to them until someone says yes.
+  const emailsToConfirm = profile.emailsToConfirm || [];
+  const noLongerWaiting = (p, email) => ((p.emailsToConfirm || []).includes(email) ? { emailsToConfirm: p.emailsToConfirm.filter((e) => e !== email) } : {});
+  const answerWaitingEmail = (email, yes) => patchProfile((p) => {
+    if (!(p.emailsToConfirm || []).includes(email)) return {};
+    const primary = cleanEmail(p.parentEmail), extras = p.additionalParentEmails || [];
+    const linked = primary === email || extras.some((e) => cleanEmail(e) === email);
+    return {
+      ...noLongerWaiting(p, email),
+      ...(!yes || linked ? {} : { ...noLongerRemoved(p, email), ...(isCompleteEmail(primary) ? { additionalParentEmails: [...extras, email] } : { parentEmail: email }) }),
+    };
+  }, true);
   const linkPrimaryEmail = (email) => patchProfile((p) => {
     const primary = cleanEmail(p.parentEmail);
     if (primary === email) return {};
     if (isCompleteEmail(primary) || (p.additionalParentEmails || []).some((e) => cleanEmail(e) === email)) return null;
-    return { parentEmail: email, ...noLongerRemoved(p, email) };
+    return { parentEmail: email, ...noLongerRemoved(p, email), ...noLongerWaiting(p, email) };
   }, true);
   const linkExtraEmail = (email) => patchProfile((p) => {
     const extras = p.additionalParentEmails || [];
     if (cleanEmail(p.parentEmail) === email) return null;
-    return extras.some((e) => cleanEmail(e) === email) ? {} : { additionalParentEmails: [...extras, email], ...noLongerRemoved(p, email) };
+    return extras.some((e) => cleanEmail(e) === email) ? {} : { additionalParentEmails: [...extras, email], ...noLongerRemoved(p, email), ...noLongerWaiting(p, email) };
   }, true);
   const [removingEmail, setRemovingEmail] = useState(null); // { gen, email } while asking
   const [cleanupNote, setCleanupNote] = useState({}); // email -> "working" | "stuck", for this load
@@ -6823,6 +6859,7 @@ function App() {
   // player gets a new one, so nothing has to guess who the old code belonged to.
   const [sharedCode, setSharedCode] = useState(null); // { names, repairing } | null
   const [codeRepair, setCodeRepair] = useState(""); // "" | "working" | "stuck" | "done"
+  const [oldCards, setOldCards] = useState([]); // emails whose old shared card couldn't be cleared
   const codeRepairBusy = useRef(false);
   const codeRepairResumed = useRef(false); // an interrupted fix resumes by itself once, then waits for a tap
   const sameParentCode = (a, b) => String(a || "").trim().toUpperCase() === String(b || "").trim().toUpperCase();
@@ -6846,12 +6883,19 @@ function App() {
     (async () => {
       try {
         const plan = await readRaw("parent-code-repair");
+        const left = await readRaw("parent-code-leftovers");
+        if (!stale) setOldCards(left === null ? [] : JSON.parse(left).flatMap((x) => x.emails));
+        if (plan !== null) {
+          if (stale) return;
+          setSharedCode({ names: [], repairing: true });
+          if (!codeRepairResumed.current) fixSharedCode();
+          return;
+        }
         const players = await readPlayers();
-        const code = plan === null ? profile.parentCode : JSON.parse(plan).oldCode;
+        const code = profile.parentCode;
         const found = !code ? [] : players.filter((p) => sameParentCode(p.saved.parentCode, code));
         if (stale) return;
-        if (plan !== null) { setSharedCode({ names: [], repairing: true }); if (!codeRepairResumed.current) fixSharedCode(); }
-        else setSharedCode(found.length > 1 ? { names: found.map((p) => (p.saved.name || "").trim() || "Unnamed player"), repairing: false } : null);
+        setSharedCode(found.length > 1 ? { names: found.map((p) => (p.saved.name || "").trim() || "Unnamed player"), repairing: false } : null);
       } catch (e) { if (!stale) setSharedCode(null); }
     })();
     return () => { stale = true; };
@@ -6863,35 +6907,71 @@ function App() {
       if (text === null) await window.storage.delete(key, shared); else await window.storage.set(key, text, shared);
       if ((await readRaw(key, shared)) !== text) throw new Error("not saved");
     };
-    const players = await readPlayers();
-    let plan = await readRaw("parent-code-repair");
-    if (plan === null) {
+    const isText = (v) => typeof v === "string" && !!v.trim();
+    const isPlan = (v) => !!v && typeof v === "object" && isText(v.oldCode) && !!v.codes && typeof v.codes === "object" && !Array.isArray(v.codes)
+      && Object.keys(v.codes).length >= 2 && Object.values(v.codes).every((c) => /^[A-Z0-9]{6}$/.test(c) && !sameParentCode(c, v.oldCode))
+      && new Set(Object.values(v.codes)).size === Object.keys(v.codes).length && Array.isArray(v.emails) && v.emails.every(isText);
+    const keyFor = (id) => (id === "default" ? "player-profile" : `player-profile:${id}`);
+    const emailsOf = (p) => [p.parentEmail, ...(p.additionalParentEmails || [])].map(cleanEmail).filter(Boolean);
+    const planText = await readRaw("parent-code-repair");
+    let plan;
+    if (planText !== null) {
+      plan = JSON.parse(planText);
+      if (!isPlan(plan)) throw new Error("damaged plan");
+    } else {
+      const players = await readPlayers();
       const oldCode = profile.parentCode;
       const affected = players.filter((p) => sameParentCode(p.saved.parentCode, oldCode));
-      if (affected.length < 2) return;
+      const left = await readRaw("parent-code-leftovers");
+      if (affected.length < 2) { if (left !== null) await clearOldCards(JSON.parse(left), put); return; }
       const taken = new Set(players.map((p) => String(p.saved.parentCode || "").trim().toUpperCase()));
       const codes = {};
       for (const p of affected) { codes[p.id] = newParentCode(taken); taken.add(codes[p.id]); }
-      const emails = affected.flatMap((p) => [p.saved.parentEmail, ...(p.saved.additionalParentEmails || []), ...(p.saved.removedParentEmails || [])]).map(cleanEmail).filter(Boolean);
-      plan = { oldCode, codes, emails: [...new Set(emails)] };
+      plan = { oldCode, codes, emails: [...new Set(affected.flatMap((p) => [...emailsOf(p.saved), ...(p.saved.removedParentEmails || []).map(cleanEmail)]))] };
       await put("parent-code-repair", JSON.stringify(plan));
-    } else plan = JSON.parse(plan);
-    for (const p of players) {
-      if (plan.codes[p.id] && sameParentCode(p.saved.parentCode, plan.oldCode)) await put(p.key, JSON.stringify({ ...p.saved, parentCode: plan.codes[p.id] }));
     }
-    // Clear only cards made under the old shared code. Each player is shared again under their own.
-    for (const email of plan.emails) {
-      const key = `parent-share-email:${email}`;
-      const raw = await readRaw(key, true);
-      if (raw === null) continue;
-      let list;
-      try { list = JSON.parse(raw); } catch (e) { continue; } // damaged: left as it is
-      if (!Array.isArray(list)) continue;
-      const next = list.filter((x) => !(x && typeof x === "object" && sameParentCode(x.code, plan.oldCode)));
-      if (next.length !== list.length) await put(key, JSON.stringify(next), true);
+    // Every planned player must be readable and hold either the old code or their own planned one.
+    const readPlanned = async (id) => {
+      const saved = JSON.parse(await readRaw(keyFor(id)));
+      if (!saved || typeof saved !== "object" || Array.isArray(saved)) throw new Error("missing or unreadable player");
+      return saved;
+    };
+    const planned = [];
+    for (const id of Object.keys(plan.codes)) {
+      const saved = await readPlanned(id);
+      if (!sameParentCode(saved.parentCode, plan.oldCode) && saved.parentCode !== plan.codes[id]) throw new Error("unexpected code");
+      planned.push({ id, saved });
     }
+    for (const { id, saved } of planned) {
+      if (saved.parentCode === plan.codes[id]) continue;
+      await put(keyFor(id), JSON.stringify({ ...saved, parentCode: plan.codes[id], parentEmail: "", additionalParentEmails: [], removedParentEmails: [],
+        emailsToConfirm: [...new Set([...(saved.emailsToConfirm || []), ...emailsOf(saved)])].filter(isCompleteEmail) }));
+    }
+    const left = await readRaw("parent-code-leftovers");
+    await clearOldCards([...(left === null ? [] : JSON.parse(left)), { oldCode: plan.oldCode, emails: plan.emails }], put);
     await put(`parent-share:${plan.oldCode}`, null, true);
+    for (const id of Object.keys(plan.codes)) if ((await readPlanned(id)).parentCode !== plan.codes[id]) throw new Error("code not saved");
     await put("parent-code-repair", null);
+  };
+  // Clears only cards made under a retired code. A damaged list can't be checked, so it's left alone
+  // and stays on record as unresolved.
+  const clearOldCards = async (groups, put) => {
+    const unresolved = [];
+    for (const { oldCode, emails } of groups) {
+      const stuck = [];
+      for (const email of emails) {
+        const key = `parent-share-email:${email}`;
+        const raw = await readRaw(key, true);
+        if (raw === null) continue;
+        let list = null;
+        try { list = JSON.parse(raw); } catch (e) {}
+        if (!Array.isArray(list)) { stuck.push(email); continue; }
+        const next = list.filter((x) => !(x && typeof x === "object" && sameParentCode(x.code, oldCode)));
+        if (next.length !== list.length) await put(key, JSON.stringify(next), true);
+      }
+      if (stuck.length) unresolved.push({ oldCode, emails: stuck });
+    }
+    await put("parent-code-leftovers", unresolved.length ? JSON.stringify(unresolved) : null);
   };
   const fixSharedCode = async () => {
     if (codeRepairBusy.current) return;
@@ -10651,16 +10731,22 @@ function App() {
                 )
               )
 
-              , (sharedCode || codeRepair === "done") && (
+              , (sharedCode || codeRepair === "done" || emailsToConfirm.length > 0 || oldCards.length > 0) && (
                 React.createElement('div', { className: "card", role: "status", style: { margin: "0 0 14px", textAlign: "left" },}
-                  , codeRepair === "done" && !sharedCode ? (
-                    React.createElement('div', { className: "lock-note",}, "Fixed. Each player has their own parent code now, and all practice history was kept. Check that each player's details and parent emails are right.")
-                  ) : (
+                  , sharedCode ? (
                     React.createElement(React.Fragment, null
                       , React.createElement('div', { className: "lock-note", style: { marginBottom: 10, overflowWrap: "anywhere" },}
-                        , sharedCode && sharedCode.repairing ? "Finishing the parent code fix." : `${sharedCode ? sharedCode.names.join(" and ") : "Two players"} share one parent code, so parent updates are paused. This gives each player their own code. Practice history stays the same. The old code stops working.`)
+                        , sharedCode.repairing ? "Finishing the parent code fix. Parent updates are paused." : `${sharedCode.names.join(" and ")} share one parent code, so parent updates are paused. This gives each player their own code. Practice history stays the same. The old code stops working, and you'll confirm who can see each player.`)
                       , codeRepair === "stuck" && React.createElement('div', { className: "error-text", role: "alert", style: { marginBottom: 10 },}, "That didn't finish. No practice history was changed. Please try again.")
                       , React.createElement('button', { className: "small-btn add", style: { minHeight: 44 }, disabled: codeRepair === "working", onClick: fixSharedCode,}, codeRepair === "working" ? "Fixing…" : codeRepair === "stuck" ? "Try Again" : "Give Each Their Own Code")
+                    )
+                  ) : (
+                    React.createElement(React.Fragment, null
+                      , codeRepair === "done" && React.createElement('div', { className: "lock-note",}, "Each player has their own parent code now. All practice history was kept. Open each player to check their details and who can see them.")
+                      , emailsToConfirm.map((email) => React.createElement(ConfirmEmailRow, { key: `${playerScope.gen}:${email}`, email: email, player: (profile.name || "").trim() || "this player", onAnswer: answerWaitingEmail,} ))
+                      , oldCards.length > 0 && React.createElement('div', { className: "lock-note", style: { marginTop: 12, overflowWrap: "anywhere" },}
+                        , `An old card may still be saved on this device for ${[...new Set(oldCards)].join(", ")}. That list is damaged, so it was left alone.`
+                        , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, disabled: codeRepair === "working", onClick: fixSharedCode,}, codeRepair === "working" ? "Checking…" : "Check Again"))
                     )
                   )
                 )
