@@ -2218,13 +2218,10 @@ function GroupsHub({ session, onSignOut, initialView }) {
       return { id: ids.get(keys[i]), ...r };
     });
     try { await keep(); } catch (e) { return { result: "failed", message: "This device's storage is full, so nothing was added. Free up space and try again." }; }
-    // Right before sending: same account, team and role on screen, and still a coach here.
-    try {
-      const me = await sb.from("team_members").select("team_id, user_id, role").eq("team_id", activeTeamId).eq("user_id", userId);
-      if (left()) return stop;
-      const row = !me.error && Array.isArray(me.data) && me.data.length === 1 ? me.data[0] : null;
-      if (!row || row.team_id !== activeTeamId || row.user_id !== userId || row.role !== "coach") return { result: "failed", message: "Your coach access to this team couldn't be confirmed, so nothing was added." };
-    } catch (e) { return { result: "failed", message: "Your coach access to this team couldn't be checked, so nothing was added. Please try again." }; }
+    // Right before sending: same account, team and role on screen, and really signed in as a coach here.
+    const coach = await confirmCoach(activeTeamId, userId);
+    if (left()) return stop;
+    if (!coach) return { result: "failed", message: coach === null ? "Your coach access to this team couldn't be checked, so nothing was added. Please try again." : "Your coach access to this team couldn't be confirmed, so nothing was added." };
     let failure = null;
     try { failure = (await sb.from("team_events").insert(withIds)).error; } catch (e) { failure = e; }
     if (failure) {
