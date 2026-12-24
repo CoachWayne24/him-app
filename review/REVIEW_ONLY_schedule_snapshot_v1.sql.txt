@@ -9,7 +9,7 @@
 -- user-chosen roles. Lock down/verify server-controlled admissions and role
 -- mutation before enabling this function. Do not use this as guardian proof.
 -- Also verify one row per (team_id,user_id) and (event_id,user_id), all FK/enum
--- constraints, legacy counts/history (orphan responses held, not erased),
+-- constraints, legacy counts/history (departed members excluded from current counts, old responses retained),
 -- query payload/window budget, trusted owner able to read complete sets, and
 -- fresh, anonymous, unauthorized, revoked, cross-team authenticated fixtures.
 --
@@ -46,7 +46,8 @@ BEGIN
     RAISE EXCEPTION USING ERRCODE = '42501', MESSAGE = 'Team access not confirmed';
   END IF;
 
-  -- Do not invent a count if historical records violate the expected model.
+  -- Current-member responses alone enter current counts; departed-member rows are preserved.
+  -- Do not invent a count if current records violate the expected model.
   IF EXISTS (
     SELECT 1 FROM public.team_members AS m
      WHERE m.team_id = _team_id
@@ -58,14 +59,16 @@ BEGIN
     SELECT 1
       FROM public.event_rsvps AS r
       JOIN public.team_events AS e ON e.id = r.event_id
-      LEFT JOIN public.team_members AS m
+      JOIN public.team_members AS m
         ON m.team_id = e.team_id AND m.user_id = r.user_id
      WHERE e.team_id = _team_id
-       AND (m.user_id IS NULL OR r.response IS NULL OR r.response NOT IN ('yes','no'))
+       AND (r.response IS NULL OR r.response NOT IN ('yes','no'))
   ) OR EXISTS (
     SELECT 1
       FROM public.event_rsvps AS r
       JOIN public.team_events AS e ON e.id = r.event_id
+     JOIN public.team_members AS m
+        ON m.team_id = e.team_id AND m.user_id = r.user_id
      WHERE e.team_id = _team_id
      GROUP BY r.event_id, r.user_id
      HAVING count(*) > 1
@@ -93,6 +96,8 @@ BEGIN
              count(*) FILTER (WHERE r.response = 'no') AS no_count,
              max(r.response) FILTER (WHERE r.user_id = caller_id) AS my_response
         FROM public.event_rsvps AS r
+        JOIN public.team_members AS m
+          ON m.team_id = e.team_id AND m.user_id = r.user_id
        WHERE r.event_id = e.id
     ) AS a
    WHERE e.team_id = _team_id;
