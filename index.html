@@ -2319,15 +2319,31 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const addableRoster = roster.filter((r) => !activeMemberIdSet.has(r.userId));
 
   /* -------- render -------- */
+  const [myKidsUnreadable, setMyKidsUnreadable] = useState(false);
   useEffect(() => {
-    (async () => {
-      setMyKidsLoaded(false);
+    let turn = 0;
+    const key = `parent-share-email:${session.user.email.trim().toLowerCase()}`;
+    const check = async () => {
+      const mine = ++turn;
+      let kids = [], unreadable = false;
       try {
-        const res = await window.storage.get(`parent-share-email:${session.user.email.trim().toLowerCase()}`, true);
-        setMyKids(res && res.value ? JSON.parse(res.value) : []);
-      } catch (e6) { setMyKids([]); }
-      setMyKidsLoaded(true);
-    })();
+        const raw = await readRaw(key, true);
+        const list = raw === null ? [] : JSON.parse(raw);
+        if (!Array.isArray(list)) throw new Error("not a list");
+        kids = list.filter((k) => k && typeof k === "object" && typeof k.name === "string" && k.name && Array.isArray(k.badges) && Array.isArray(k.myVideos));
+      } catch (e6) { unreadable = true; }
+      if (mine !== turn) return;
+      setMyKids(kids); setMyKidsUnreadable(unreadable); setMyKidsLoaded(true);
+    };
+    // Look again when another tab changes it, or when this page comes back into view.
+    const onStorage = (e) => { if (e.key === null || e.key === `shared:${key}`) check(); };
+    const onVisible = () => { if (document.visibilityState === "visible") check(); };
+    setMyKidsLoaded(false);
+    check();
+    window.addEventListener("storage", onStorage);
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => { turn = -1; window.removeEventListener("storage", onStorage); window.removeEventListener("focus", check); document.removeEventListener("visibilitychange", onVisible); };
   }, [session.user.email]);
 
   const lookupParentCode = async () => {
@@ -2427,6 +2443,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
         , (() => {
           let hook, sub;
           if (!myKidsLoaded) { hook = "Checking In"; sub = "Loading your player's progress…"; }
+          else if (myKidsUnreadable) { hook = "Couldn't Load"; sub = "The saved player list on this device couldn't be read. Nothing was changed. Reload to try again."; }
           else if (myKids.length === 0) { hook = "Not Linked Yet"; sub = `Ask your player to add ${session.user.email} as their Parent/Guardian Email on this device, under Linked Accounts in the player's menu.`; }
           else if (myKids.length > 1) { hook = "Your Players"; sub = `${myKids.length} linked. Here's how each of them is doing.`; }
           else {
@@ -2445,7 +2462,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
         })()
         , React.createElement('div', { className: "card",}
           , !myKidsLoaded && React.createElement('div', { className: "loading-row",}, "Checking for linked players…"   )
-          , myKidsLoaded && myKids.length === 0 && (
+          , myKidsLoaded && !myKidsUnreadable && myKids.length === 0 && (
             React.createElement('div', { className: "lock-note", style: { marginBottom: 12 },}, "Then come back to this page on this same device. It doesn't connect separate phones yet."               )
           )
           , myKids.map((kid) => (
@@ -5419,6 +5436,30 @@ function LinkEmailForm({ label, placeholder, note, linked, onLink }) {
   );
 }
 
+function RemoveEmailConfirm({ email, onRemove, onClose }) {
+  const [saving, setSaving] = useState(false);
+  const [problem, setProblem] = useState("");
+  const remove = async () => {
+    if (saving) return;
+    setSaving(true); setProblem("");
+    const result = await onRemove(email);
+    setSaving(false);
+    if (result === "saved") onClose();
+    else setProblem(result === "unknown" ? "We couldn't confirm whether that saved. Tap Try Again." : "That didn't save, so they still have access. You can try again.");
+  };
+  const tap = { minHeight: 44 };
+  return (
+    React.createElement('div', { style: { margin: "10px 0" },}
+      , React.createElement('div', { className: "lock-note", style: { marginBottom: 10, overflowWrap: "anywhere" },}, "Remove ", React.createElement('b', { style: { color: "#F1EDE4" },}, email), "? They'll stop seeing this player by email in Parent View on this device. The player code still works for anyone who has it.")
+      , React.createElement('div', { style: { display: "flex", gap: 8 },}
+        , React.createElement('button', { className: "small-btn danger", style: tap, disabled: saving, onClick: remove,}, saving ? "Removing…" : problem ? "Try Again" : "Yes, Remove")
+        , React.createElement('button', { className: "small-btn", style: tap, disabled: saving, onClick: onClose,}, "Keep")
+      )
+      , problem && React.createElement('div', { className: "error-text", role: "alert",}, problem)
+    )
+  );
+}
+
 const DEFAULT_PROGRAM = { week: 1, baseLevel: 1, focusAreas: ["ballhandling", "shooting"], minutesPerDay: 20, equipment: "hoop", ageGroup: "youth", dailyGoalMinutes: 20, weeklyGoalDays: 4 };
 
 function App() {
@@ -5472,6 +5513,21 @@ function App() {
     lastSaveOf.current[copyKey] = ++saveTurn.current;
     delete savedCopies.current[copyKey];
     return saveTurn.current;
+  };
+  // False if another player on this device has the same parent code. Throws if that can't be checked.
+  const isOnlyPlayerWithCode = async (code, playerId) => {
+    const same = (c) => String(c || "").trim().toUpperCase() === String(code || "").trim().toUpperCase();
+    const list = await readRaw("device-profiles");
+    const ids = new Set([...deviceProfiles, ...(list === null ? [] : JSON.parse(list).profiles)].map((p) => p.id));
+    for (const id of ids) {
+      if (id === playerId) continue;
+      const raw = await readRaw(id === "default" ? "player-profile" : `player-profile:${id}`);
+      if (raw === null) continue;
+      const other = JSON.parse(raw);
+      if (!other || typeof other !== "object" || Array.isArray(other)) throw new Error("unreadable profile");
+      if (same(other.parentCode)) return false;
+    }
+    return true;
   };
   const saveAndConfirm = async (key, next, shared, started) => {
     const copyKey = `${shared ? "shared:" : ""}${key}`;
@@ -6271,6 +6327,8 @@ function App() {
     const gen = ++playerLoadGen.current;
     const live = () => gen === playerLoadGen.current;
     setPlayerScope({ gen, id: activeProfileId, ready: {}, bad: {} });
+    setRemovingEmail(null);
+    setCleanupNote({});
     photoTurn.current++;
     setPhotoUploading(false);
     setPhotoUploadError("");
@@ -6682,21 +6740,73 @@ function App() {
   const linkedEmails = [primaryEmail, ...extraEmails.map((e) => String(e).trim().toLowerCase())];
   // Checked against the stored profile when the save runs, not against what was on screen.
   const cleanEmail = (e) => String(e || "").trim().toLowerCase();
+  // removedParentEmails: people taken off this player whose old copy isn't confirmed gone yet.
+  // Saved with the removal itself, so an interrupted cleanup is finished next time.
+  const removedEmails = profile.removedParentEmails || [];
+  const noLongerRemoved = (p, email) => ((p.removedParentEmails || []).includes(email) ? { removedParentEmails: p.removedParentEmails.filter((e) => e !== email) } : {});
   const linkPrimaryEmail = (email) => patchProfile((p) => {
     const primary = cleanEmail(p.parentEmail);
     if (primary === email) return {};
     if (isCompleteEmail(primary) || (p.additionalParentEmails || []).some((e) => cleanEmail(e) === email)) return null;
-    return { parentEmail: email };
+    return { parentEmail: email, ...noLongerRemoved(p, email) };
   }, true);
   const linkExtraEmail = (email) => patchProfile((p) => {
     const extras = p.additionalParentEmails || [];
     if (cleanEmail(p.parentEmail) === email) return null;
-    return extras.some((e) => cleanEmail(e) === email) ? {} : { additionalParentEmails: [...extras, email] };
+    return extras.some((e) => cleanEmail(e) === email) ? {} : { additionalParentEmails: [...extras, email], ...noLongerRemoved(p, email) };
   }, true);
+  const [removingEmail, setRemovingEmail] = useState(null); // { gen, email } while asking
+  const [cleanupNote, setCleanupNote] = useState({}); // email -> "working" | "stuck", for this load
+  const [cleanupTry, setCleanupTry] = useState(0);
+  const cleanupsTried = useRef(new Set());
   const revokeParentAccess = (email) => patchProfile((p) => {
     const extras = p.additionalParentEmails || [];
-    return extras.includes(email) ? { additionalParentEmails: extras.filter((e) => e !== email) } : {};
-  });
+    const isPrimary = cleanEmail(p.parentEmail) === email;
+    if (!isPrimary && !extras.some((e) => cleanEmail(e) === email)) return {};
+    return {
+      ...(isPrimary ? { parentEmail: "" } : {}),
+      additionalParentEmails: extras.filter((e) => cleanEmail(e) !== email),
+      removedParentEmails: [...(p.removedParentEmails || []).filter((e) => e !== email), email],
+    };
+  }, true);
+  // Takes only this player out of that email's record. Everyone else in it is kept exactly.
+  const clearOldCopy = async (email) => {
+    const profileKey = pKey("player-profile"), playerId = activeProfileId;
+    const step = shareWrites.current.then(async () => {
+      const p = JSON.parse(await readRaw(profileKey));
+      if (!(p.removedParentEmails || []).includes(email)) return true;
+      if ([p.parentEmail, ...(p.additionalParentEmails || [])].some((e) => cleanEmail(e) === email)) return true; // linked again since
+      if (!p.parentCode) return true; // never shared
+      const key = `parent-share-email:${email}`;
+      const raw = await readRaw(key, true);
+      if (raw === null) return true;
+      if (!(await isOnlyPlayerWithCode(p.parentCode, playerId))) return false;
+      const list = JSON.parse(raw);
+      if (!Array.isArray(list)) return false;
+      const code = p.parentCode.trim().toUpperCase();
+      const next = list.filter((x) => !(x && typeof x === "object" && String(x.code || "").trim().toUpperCase() === code));
+      if (next.length === list.length) return true;
+      const text = JSON.stringify(next);
+      try { await window.storage.set(key, text, true); } catch (e) {}
+      return (await readRaw(key, true)) === text; // storage decides
+    }).catch(() => false);
+    shareWrites.current = step;
+    return step;
+  };
+  useEffect(() => {
+    if (!isConfirmed("profile")) return;
+    const gen = playerScope.gen;
+    removedEmails.forEach(async (email) => {
+      const tag = `${gen}:${email}`;
+      if (cleanupsTried.current.has(tag)) return;
+      cleanupsTried.current.add(tag);
+      const note = (v) => { if (gen === playerLoadGen.current) setCleanupNote((prev) => ({ ...prev, [email]: v })); };
+      note("working");
+      const cleared = (await clearOldCopy(email)) && (await patchProfile((p) => noLongerRemoved(p, email), true)) === "saved";
+      if (cleared) cleanupsTried.current.delete(tag); // a later removal gets its own cleanup
+      note(cleared ? undefined : "stuck");
+    });
+  }, [profile, playerScope, cleanupTry]);
 
   const [showPrivacySection, setShowPrivacySection] = useState(false);
   const [showLinkedAccounts, setShowLinkedAccounts] = useState(false);
@@ -6770,15 +6880,7 @@ function App() {
           const copyKey = `${shared ? "shared:" : ""}${key}`;
           if (!(copyKey in savedCopies.current) || (await readRaw(key, shared)) !== savedCopies.current[copyKey]) return false;
         }
-        const list = await readRaw("device-profiles");
-        const ids = new Set([...deviceProfiles, ...(list === null ? [] : JSON.parse(list).profiles)].map((p) => p.id));
-        for (const id of ids) {
-          if (id === activeProfileId) continue;
-          const raw = await readRaw(id === "default" ? "player-profile" : `player-profile:${id}`);
-          if (raw === null) continue;
-          const other = JSON.parse(raw);
-          if (!other || typeof other !== "object" || Array.isArray(other) || sameCode(other.parentCode)) return false;
-        }
+        if (!(await isOnlyPlayerWithCode(profile.parentCode, activeProfileId))) return false;
       } catch (e) { return false; }
       return current();
     };
@@ -10473,7 +10575,7 @@ function App() {
                   , showLinkedAccounts && (
                     React.createElement('div', { className: "settings-item-expand",}
                       , hasPrimaryEmail ? (
-                        React.createElement('div', { className: "lock-note", style: { marginBottom: 12, overflowWrap: "anywhere" },}, "Linked to "  , React.createElement('b', { style: { color: "#F1EDE4" },}, primaryEmail), React.createElement('div', { style: { marginTop: 4 },}, linkStatus(primaryEmail)))
+                        React.createElement('div', { className: "lock-note", style: { marginBottom: 12, overflowWrap: "anywhere" },}, "Linked to "  , React.createElement('b', { style: { color: "#F1EDE4" },}, primaryEmail), React.createElement('div', { style: { marginTop: 4 },}, linkStatus(primaryEmail)), React.createElement('button', { className: "small-btn danger", style: { minHeight: 44, marginTop: 8, display: "block" }, onClick: () => setRemovingEmail({ gen: playerScope.gen, email: primaryEmail }),}, "Remove"))
                       ) : (
                         React.createElement(LinkEmailForm, { key: `primary:${playerScope.gen}`, label: "Parent / Guardian Email", placeholder: "parent@email.com", linked: linkedEmails, onLink: linkPrimaryEmail,
                           note: "They can see this player in Parent View when they sign in on this device. It doesn't reach their own phone yet.",} )
@@ -10482,17 +10584,26 @@ function App() {
                       , (profile.additionalParentEmails || []).length > 0 && (
                         React.createElement('div', { style: { marginTop: 14 },}
                           , React.createElement('label', { className: "field-label", style: { marginBottom: 6 },}, "Also Shared With"  )
-                          , profile.additionalParentEmails.map((email) => (
-                            React.createElement('div', { key: email, className: "group-row", style: { padding: "8px 0" },}
+                          , profile.additionalParentEmails.map((email, i) => (
+                            React.createElement('div', { key: `${email}:${i}`, className: "group-row", style: { padding: "8px 0" },}
                               , React.createElement('div', { className: "group-row-avatar small" ,}, initials(email))
                               , React.createElement('div', { className: "group-row-info",}, React.createElement('div', { className: "group-row-name", style: { fontSize: 13, overflowWrap: "anywhere" },}, email), React.createElement('div', { className: "lock-note", style: { marginTop: 4 },}, linkStatus(email)))
-                              , React.createElement('button', { className: "small-btn danger" , onClick: () => revokeParentAccess(email),}, "Remove")
+                              , React.createElement('button', { className: "small-btn danger", style: { minHeight: 44 }, onClick: () => setRemovingEmail({ gen: playerScope.gen, email: cleanEmail(email) }),}, "Remove")
                             )
                           ))
                         )
                       )
 
-                      , extraEmails.length > 0 && React.createElement('div', { className: "lock-note", style: { marginTop: 6 },}, "Removing someone stops new updates. An older copy can still show in Parent View on this device.")
+                      , removingEmail && removingEmail.gen === playerScope.gen && linkedEmails.includes(removingEmail.email) && (
+                        React.createElement(RemoveEmailConfirm, { key: `${removingEmail.gen}:${removingEmail.email}`, email: removingEmail.email, onRemove: revokeParentAccess, onClose: () => setRemovingEmail(null),} )
+                      )
+                      , removedEmails.map((email) => (
+                        React.createElement('div', { key: `removed:${email}`, className: "lock-note", style: { marginTop: 10, overflowWrap: "anywhere" },}
+                          , React.createElement('b', { style: { color: "#F1EDE4" },}, email)
+                          , cleanupNote[email] === "stuck" ? " was removed, but an old copy may still show in Parent View on this device." : " was removed. Clearing the old copy…"
+                          , cleanupNote[email] === "stuck" && React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: () => { cleanupsTried.current.delete(`${playerScope.gen}:${email}`); setCleanupTry((n) => n + 1); },}, "Try Again")
+                        )
+                      ))
 
                       , React.createElement('div', { style: { marginTop: 14 },}
                         , React.createElement(LinkEmailForm, { key: `extra:${playerScope.gen}`, label: "Grant Access To Someone Else", placeholder: "family@email.com", linked: linkedEmails, onLink: linkExtraEmail,
