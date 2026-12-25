@@ -5384,6 +5384,17 @@ function GameStatsTool({ teamId, teamName, userId }) {
   const [entries, setEntries] = useState({}); // `${gamePlayerId}:${categoryId}` -> { id, value }
   const [entriesLoaded, setEntriesLoaded] = useState(false);
   const [selectedPlayerId, setSelectedPlayerId] = useState(null);
+  const gamePlayerDrafts=useRef(new Map());
+  const gamePlayerDraftVisit=useRef(null);
+  const [gamePlayerInputNotice,setGamePlayerInputNotice]=useState("");
+  const gamePlayerDraftSet=(field,value)=>{
+    if(!alive.current||visitRef.current!==visit||gamePlayerDraftVisit.current!==visit)return;
+    const prior=gamePlayerDrafts.current.get(scopeKey)||{rosterId:"",oppName:"",oppJersey:""};
+    gamePlayerDrafts.current.set(scopeKey,{...prior,[field]:value});
+    if(field==="rosterId")setNewUsRosterId(value);
+    else if(field==="oppName")setNewOppName(value);
+    else setNewOppJersey(value);
+  };
   const [busy, setBusy] = useState(false);
   const [gameNoteDraft, setGameNoteDraft] = useState("");
   const [savingGameNote, setSavingGameNote] = useState(false);
@@ -5407,6 +5418,23 @@ function GameStatsTool({ teamId, teamName, userId }) {
   const editGate=useRef(false);
   const currentCoachForEdit=async()=>listReady&&alive.current&&visitRef.current===visit&&await confirmCoach(teamId,userId)===true&&alive.current&&visitRef.current===visit;
   const dataReady=listReady&&activeGameId!==null&&verifiedEntries===visit&&verifiedPlayers===visit&&entriesLoaded&&gamePlayersLoaded;
+  const playerInputReady=listReady&&!!activeGameId&&verifiedPlayers===visit&&gamePlayersLoaded;
+  const playerInputScope=useRef(null);
+  playerInputScope.current={visit,ready:playerInputReady,roster,players:verifiedPlayers===visit?gamePlayers:[]};
+  const playerInputCurrent=v=>alive.current&&visitRef.current===v&&playerInputScope.current?.visit===v&&playerInputScope.current.ready;
+  React.useLayoutEffect(()=>{
+    gamePlayerDraftVisit.current=visit;
+    const d=gamePlayerDrafts.current.get(scopeKey)||{rosterId:"",oppName:"",oppJersey:""};
+    setNewUsRosterId(d.rosterId);setNewOppName(d.oppName);setNewOppJersey(d.oppJersey);
+    setGamePlayerInputNotice("");
+  },[visit]);
+  React.useLayoutEffect(()=>{
+    if(!playerInputReady||!newUsRosterId)return;
+    if(!roster.some(r=>r.id===newUsRosterId&&r.team_id===teamId)||gamePlayers.some(p=>p.roster_id===newUsRosterId)){
+      gamePlayerDraftSet("rosterId","");
+      setGamePlayerInputNotice("That roster choice is no longer available in this game. Pick again.");
+    }
+  },[visit,playerInputReady,newUsRosterId,roster,gamePlayers]);
 
 
   const loadCategories = useCallback(async () => {
@@ -5620,30 +5648,32 @@ function GameStatsTool({ teamId, teamName, userId }) {
     return () => { disconnectOptionalRealtime(channel); };
   }, [activeGameId, loadEntries]);
 
-  const addGamePlayer = async (side) => {
-    if(editGate.current||writeRef.current.busy)return;
-    editGate.current=true;
+  const addGamePlayer=async side=>{
+    const v=visit;
+    if(!playerInputCurrent(v)||editGate.current||writeRef.current.busy)return;
+    const draft={rosterId:newUsRosterId,oppName:newOppName,oppJersey:newOppJersey};
+    editGate.current=true;setBusy(true);
     try{
-      if(!await currentCoachForEdit())return;
-    setBusy(true);
-    try {
+      if(!await currentCoachForEdit()||!playerInputCurrent(v))return;
       let payload;
-      if (side === "us") {
-        const rp = roster.find((r) => r.id === newUsRosterId);
-        if (!rp) { alert("Pick a player from your roster."); setBusy(false); return; }
-        payload = { game_id: activeGameId, team_id: teamId, side: "us", name: rp.name, jersey_number: rp.jersey_number || null, roster_id: rp.id };
-      } else {
-        if (!newOppName.trim()) { setBusy(false); return; }
-        payload = { game_id: activeGameId, team_id: teamId, side: "opponent", name: newOppName.trim(), jersey_number: newOppJersey.trim() || null, roster_id: null };
+      if(side==="us"){
+        const current=playerInputScope.current;
+        const rp=current.roster.find(r=>r.id===draft.rosterId&&r.team_id===teamId);
+        if(!rp||current.players.some(p=>p.roster_id===rp.id)){setGamePlayerInputNotice("That roster choice is no longer available. Pick again.");return;}
+        payload={game_id:activeGameId,team_id:teamId,side:"us",name:rp.name,jersey_number:rp.jersey_number||null,roster_id:rp.id};
+      }else{
+        if(!draft.oppName.trim())return;
+        payload={game_id:activeGameId,team_id:teamId,side:"opponent",name:draft.oppName.trim(),jersey_number:draft.oppJersey.trim()||null,roster_id:null};
       }
-      const { error } = await sb.from("game_players").insert(payload);
-      if (error) throw error;
-      if (side === "us") setNewUsRosterId(""); else { setNewOppName(""); setNewOppJersey(""); }
+      const {error}=await sb.from("game_players").insert(payload);
+      if(!alive.current||visitRef.current!==v)return;
+      if(error)throw error;
+      const latest=gamePlayerDrafts.current.get(scopeKey)||{rosterId:"",oppName:"",oppJersey:""};
+      if(side==="us"&&latest.rosterId===draft.rosterId)gamePlayerDraftSet("rosterId","");
+      if(side==="opponent"&&latest.oppName===draft.oppName&&latest.oppJersey===draft.oppJersey){gamePlayerDraftSet("oppName","");gamePlayerDraftSet("oppJersey","");}
       await loadGamePlayers();
-    } catch (ex) {
-      alert(ex.message || "Could not add player.");
-    } finally { setBusy(false); }
-    }finally{editGate.current=false;}
+    }catch(ex){if(alive.current&&visitRef.current===v)alert(ex.message||"Could not add player.");}
+    finally{editGate.current=false;if(alive.current)setBusy(false);}
   };
 
   const removeGamePlayer = async (id) => {
@@ -5658,23 +5688,23 @@ function GameStatsTool({ teamId, teamName, userId }) {
     }finally{editGate.current=false;}
   };
 
-  const addFullRoster = async () => {
-    if(editGate.current||writeRef.current.busy)return;
-    editGate.current=true;
+  const addFullRoster=async()=>{
+    const v=visit;
+    if(!playerInputCurrent(v)||editGate.current||writeRef.current.busy)return;
+    editGate.current=true;setBusy(true);
     try{
-      if(!await currentCoachForEdit())return;
-    const toAdd = roster.filter((r) => !rosterIdsInGame.has(r.id));
-    if (toAdd.length === 0) return;
-    setBusy(true);
-    try {
-      const rows = toAdd.map((rp) => ({ game_id: activeGameId, team_id: teamId, side: "us", name: rp.name, jersey_number: rp.jersey_number || null, roster_id: rp.id }));
-      const { error } = await sb.from("game_players").insert(rows);
-      if (error) throw error;
+      if(!await currentCoachForEdit()||!playerInputCurrent(v))return;
+      const now=playerInputScope.current;
+      const ids=new Set(now.players.map(p=>p.roster_id).filter(Boolean));
+      const toAdd=now.roster.filter(r=>r.team_id===teamId&&!ids.has(r.id));
+      if(!toAdd.length)return;
+      const rows=toAdd.map(r=>({game_id:activeGameId,team_id:teamId,side:"us",name:r.name,jersey_number:r.jersey_number||null,roster_id:r.id}));
+      const {error}=await sb.from("game_players").insert(rows);
+      if(!alive.current||visitRef.current!==v)return;
+      if(error)throw error;
       await loadGamePlayers();
-    } catch (ex) {
-      alert(ex.message || "Could not add the full roster.");
-    } finally { setBusy(false); }
-    }finally{editGate.current=false;}
+    }catch(ex){if(alive.current&&visitRef.current===v)alert(ex.message||"Could not add the full roster.");}
+    finally{editGate.current=false;if(alive.current)setBusy(false);}
   };
 
   const runStatQueue=async(state)=>{
@@ -5987,6 +6017,7 @@ function GameStatsTool({ teamId, teamName, userId }) {
 
           , React.createElement('div', { className: "card",}
             , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Players in This Game"   )
+            , gamePlayerInputNotice&&React.createElement('div',{className:"lock-note",role:"status"},gamePlayerInputNotice)
             , React.createElement('div', { className: "field-label", style: { marginBottom: 6, fontSize: 11 },}, teamName)
             , React.createElement('div', { className: "chip-row", style: { marginBottom: 8 },}
               , usPlayers.map((p) => (
@@ -5994,12 +6025,12 @@ function GameStatsTool({ teamId, teamName, userId }) {
               ))
             )
             , React.createElement('div', { style: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 },}
-              , React.createElement('select', { className: "text-input", style: { flex: 1, minWidth: 140 }, value: newUsRosterId, onChange: (e) => setNewUsRosterId(e.target.value),}
+              , React.createElement('select', { className: "text-input", style: { flex: 1, minWidth: 140 }, value: newUsRosterId, disabled: !playerInputReady, onChange: (e) => gamePlayerDraftSet("rosterId",e.target.value),}
                 , React.createElement('option', { value: "",}, "Pick from roster…"  )
                 , roster.filter((r) => !rosterIdsInGame.has(r.id)).map((r) => React.createElement('option', { key: r.id, value: r.id,}, r.name, r.jersey_number ? ` (#${r.jersey_number})` : ""))
               )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !newUsRosterId, onClick: () => addGamePlayer("us"),}, "Add")
-              , React.createElement('button', { className: "generate-btn secondary", style: { width: "auto", marginTop: 0 }, disabled: busy || roster.filter((r) => !rosterIdsInGame.has(r.id)).length === 0, onClick: addFullRoster, title: "Add every roster player not already in this game",}, "+ Add Full Roster")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !playerInputReady || !newUsRosterId, onClick: () => addGamePlayer("us"),}, "Add")
+              , React.createElement('button', { className: "generate-btn secondary", style: { width: "auto", marginTop: 0 }, disabled: busy || !playerInputReady || roster.filter((r) => !rosterIdsInGame.has(r.id)).length === 0, onClick: addFullRoster, title: "Add every roster player not already in this game",}, "+ Add Full Roster")
             )
 
             , React.createElement('div', { className: "field-label", style: { marginBottom: 6, fontSize: 11 },}, "Opponent")
@@ -6009,9 +6040,9 @@ function GameStatsTool({ teamId, teamName, userId }) {
               ))
             )
             , React.createElement('div', { style: { display: "flex", gap: 8, flexWrap: "wrap" },}
-              , React.createElement('input', { className: "text-input", style: { width: 70 }, value: newOppJersey, onChange: (e) => setNewOppJersey(e.target.value), placeholder: "#",} )
-              , React.createElement('input', { className: "text-input", style: { flex: 1, minWidth: 120 }, value: newOppName, onChange: (e) => setNewOppName(e.target.value), placeholder: "Opponent player name"  , onKeyDown: (e) => { if (e.key === "Enter") addGamePlayer("opponent"); },} )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !newOppName.trim(), onClick: () => addGamePlayer("opponent"),}, "Add")
+              , React.createElement('input', { className: "text-input", style: { width: 70 }, value: newOppJersey, disabled: !playerInputReady, onChange: (e) => gamePlayerDraftSet("oppJersey",e.target.value), placeholder: "#",} )
+              , React.createElement('input', { className: "text-input", style: { flex: 1, minWidth: 120 }, value: newOppName, disabled: !playerInputReady, onChange: (e) => gamePlayerDraftSet("oppName",e.target.value), placeholder: "Opponent player name"  , onKeyDown: (e) => { if (e.key === "Enter") addGamePlayer("opponent"); },} )
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !playerInputReady || !newOppName.trim(), onClick: () => addGamePlayer("opponent"),}, "Add")
             )
           )
 
