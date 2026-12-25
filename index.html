@@ -2362,7 +2362,8 @@ function FamilyGamePass({event,team,rsvp,saving,confirmed,confirmedAt,court,medi
  );
 }
 
-function GroupsHub({ session, onSignOut, initialView }) {
+function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
+  const coachScheduleOnly=typeof coachScheduleTeamId==="string"&&coachScheduleTeamId.length>0;
   const [groupsView, setGroupsView] = useState(initialView === "parentview" ? "parentview" : "profile"); // "profile" | "chats" | "parentview"
   const [showParentView, setShowParentView] = useState(false);
   const [profile, setProfile] = useState(null);
@@ -2419,6 +2420,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
   const userId = session.user.id;
   useEffect(() => {
+    if(coachScheduleOnly)return;
     (async () => {
       try {
         const res = await window.storage.get(`dm-last-viewed:${userId}`);
@@ -2453,6 +2455,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
   /* -------- load profile -------- */
   useEffect(() => {
+    if(coachScheduleOnly)return;
     (async () => {
       const { data } = await sb.from("profiles").select("*").eq("id", userId).single();
       setProfile(data || null);
@@ -2461,6 +2464,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
   /* -------- load my teams -------- */
   const loadTeams = useCallback(async () => {
+    if(coachScheduleOnly)return;
     setTeamsLoaded(false);
     const { data, error } = await sb
       .from("team_members")
@@ -2475,12 +2479,31 @@ function GroupsHub({ session, onSignOut, initialView }) {
   }, [userId, activeTeamId]);
 
   useEffect(() => { loadTeams(); }, [loadTeams]);
+  const [coachRouteRetry,setCoachRouteRetry]=useState(0);
+  React.useLayoutEffect(()=>{
+    if(!coachScheduleOnly)return;
+    let cancelled=false;
+    setTeamsLoaded(false);setActiveTeamId(null);setTeams([]);
+    (async()=>{
+      try {
+        const r=await sb.from("team_members").select("team_id,user_id,role,team:teams(id,name)",{count:"exact"}).eq("team_id",coachScheduleTeamId).eq("user_id",userId);
+        if(cancelled)return;
+        const row=Array.isArray(r.data)&&r.count===1&&r.data.length===1?r.data[0]:null;
+        const valid=!r.error&&row&&row.team_id===coachScheduleTeamId&&row.user_id===userId&&row.role==="coach"&&row.team?.id===coachScheduleTeamId&&typeof row.team?.name==="string";
+        if(valid&&await confirmCoach(coachScheduleTeamId,userId)===true&&!cancelled){
+          setTeams([{team:row.team,role:"coach"}]);setActiveTeamId(coachScheduleTeamId);
+        }
+      }catch(e){}
+      if(!cancelled)setTeamsLoaded(true);
+    })();
+    return()=>{cancelled=true;};
+  },[coachScheduleOnly,coachScheduleTeamId,userId,coachRouteRetry]);
 
   const activeTeam = teams.find((t) => t.team.id === activeTeamId) || null;
 
   /* -------- load team roster (for adding people to groups) -------- */
   const loadRoster = useCallback(async () => {
-    if (!activeTeamId) { setRoster([]); setRosterLoaded(true); return; }
+    if (coachScheduleOnly||!activeTeamId) { setRoster([]); setRosterLoaded(true); return; }
     setRosterLoaded(false);
     const { data } = await sb.from("team_members").select("user_id, role, profiles(full_name)").eq("team_id", activeTeamId);
     setRoster((data || []).map((r) => ({ userId: r.user_id, role: r.role, fullName: _optionalChain([r, 'access', _10 => _10.profiles, 'optionalAccess', _11 => _11.full_name]) || "Teammate" })));
@@ -2800,7 +2823,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const familyPassEvent=familyNextGame;
   const [urgentBanner, setUrgentBanner] = useState(null);
   const loadUrgentBanner = useCallback(async () => {
-    if (!activeTeamId || myGroupIds.size === 0) { setUrgentBanner(null); return; }
+    if (coachScheduleOnly||!activeTeamId || myGroupIds.size === 0) { setUrgentBanner(null); return; }
     const { data: myChannels } = await sb.from("channels").select("id, group_id").in("group_id", [...myGroupIds]);
     const channelIds = (myChannels || []).map((c) => c.id);
     if (channelIds.length === 0) { setUrgentBanner(null); return; }
@@ -2819,7 +2842,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   useEffect(() => { loadUrgentBanner(); }, [loadUrgentBanner]);
 
   useEffect(() => {
-    if (!activeTeamId) return;
+    if (coachScheduleOnly||!activeTeamId) return;
     const channel = connectOptionalRealtime(()=>sb
       .channel(`urgent-${activeTeamId}`)
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages" }, (payload) => {
@@ -2831,7 +2854,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const [teamPlays, setTeamPlays] = useState([]);
   const [teamPlaysLoaded, setTeamPlaysLoaded] = useState(false);
   useEffect(() => {
-    if (!activeTeamId) { setTeamPlays([]); setTeamPlaysLoaded(true); return; }
+    if (coachScheduleOnly||!activeTeamId) { setTeamPlays([]); setTeamPlaysLoaded(true); return; }
     (async () => {
       setTeamPlaysLoaded(false);
       const { data } = await sb.from("team_plays").select("id, name, image_data, created_at, profiles(full_name)").eq("team_id", activeTeamId).order("created_at", { ascending: false });
@@ -2842,7 +2865,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
   /* -------- load groups for active team -------- */
   const loadGroups = useCallback(async () => {
-    if (!activeTeamId) { setGroups([]); setGroupsLoaded(true); return; }
+    if (coachScheduleOnly||!activeTeamId) { setGroups([]); setGroupsLoaded(true); return; }
     setGroupsLoaded(false);
     const { data: groupRows } = await sb.from("groups").select("*").eq("team_id", activeTeamId).order("created_at");
     const ids = (groupRows || []).map((g) => g.id);
@@ -3202,6 +3225,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   /* -------- render -------- */
   const [myKidsUnreadable, setMyKidsUnreadable] = useState(false);
   useEffect(() => {
+    if(coachScheduleOnly)return;
     let turn = 0;
     const key = `parent-share-email:${session.user.email.trim().toLowerCase()}`;
     const check = async () => {
@@ -3270,6 +3294,192 @@ function GroupsHub({ session, onSignOut, initialView }) {
     try { await sb.from("profiles").update({ role, coaching_type: role === "coach" ? (coachingType !== undefined ? coachingType : acctCoachType) : null }).eq("id", session.user.id); } catch (e9) {}
     setAcctSaving(false);
   };
+
+  const renderTeamSchedule=()=>React.createElement(React.Fragment,null
+      , activeTeamId && (
+        React.createElement('div', { className: "card",}
+          , React.createElement('div', { style: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 },}
+            , React.createElement('div', { className: "field-label", style: { marginBottom: 0 },}, "Upcoming Events" )
+            , _optionalChain([activeTeam, 'optionalAccess', _36 => _36.role]) === "coach" && (
+              React.createElement('div', { style: { display: "flex", gap: 8 },}
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere!=="ok"||eventWriting||courtBusy||mediaBusy, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere!=="ok"||eventWriting||courtBusy||mediaBusy, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
+              )
+            )
+          )
+
+          , currentEventForm && scheduleHere!=="denied" && showBulkEvents && (
+            React.createElement('div', { className: "new-group-form", style: { marginTop: 12 },}
+              , React.createElement('div', { className: "lock-note", style: { marginBottom: 8 },}, "One event per line: "
+                    , React.createElement('b', null, "Title | Type | Date | Time | Location"        ), " — Type is practice, game, or other. Location is optional."
+                , React.createElement('br', null ), "Example: " , React.createElement('span', { style: { fontFamily: "monospace" },}, "vs Eagles | game | 2026-08-15 | 10:00 | Lincoln Gym"          )
+              )
+              , React.createElement('textarea', { className: "text-input", style: { minHeight: 110, fontFamily: "monospace", fontSize: 12 }, disabled:eventWriting, value: bulkEventsText, onChange: (e) => setBulkEventsText(e.target.value), placeholder: "vs Eagles | game | 2026-08-15 | 10:00 | Lincoln Gym\nTuesday Practice | practice | 2026-08-18 | 18:00 | Home Court",} )
+              , bulkEventsErrors.length > 0 && (
+                React.createElement('div', { className: "error-text",}
+                  , bulkEventsErrors.map((e, i) => React.createElement('div', { key: i,}, e))
+                )
+              )
+              , React.createElement('button', { className: "generate-btn", disabled: busy||eventWriting||courtBusy||mediaBusy||scheduleHere!=="ok", onClick: importBulkEvents,}, eventWriting ? "Importing…" : "Import Events")
+            )
+          )
+          , currentEventForm && scheduleHere!=="denied" && showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
+            React.createElement(CalendarUpload, { key: `${scheduleScope}:${visit}`, events: upcomingEvents, store: `calendar-imports:${userId}:${activeTeamId}`, disabled: busy || courtBusy || mediaBusy || scheduleHere !== "ok",
+              onRefresh: async () => {
+                if(!canActSchedule())return null;
+                const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
+                try {
+                  const r = await sb.from("team_events").select("id,team_id,title,event_type,start_time,location", { count: "exact" }).eq("team_id", activeTeamId).gte("start_time", since);
+                  return canActSchedule()&&!r.error && Array.isArray(r.data) && r.count === r.data.length&&r.data.every(e=>e.team_id===activeTeamId) ? r.data : null;
+                } catch (e) { return null; }
+              },
+              onAdd: async (rows) => {
+                if(courtBusy||mediaBusy)return "Finish the current game update before adding events.";
+                setBusy(true);
+                const saved = await saveEvents(rows.map((r) => ({ team_id: activeTeamId, title: r.title, event_type: r.event_type, start_time: r.start_time, location: r.location, created_by: userId })));
+                setBusy(false);
+                if (saved.result !== "saved") return eventProblem(saved);
+                await latestLoadEvents.current();
+                return "";
+              },} )
+          )
+
+          , currentEventForm && scheduleHere!=="denied" && showNewEvent && (
+            React.createElement('div', { className: "new-group-form", style: { marginTop: 12 },}
+              , React.createElement('div', { className: "field",}
+                , React.createElement('label', { className: "field-label",}, "Title")
+                , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventTitle, onChange: (e) => setNewEventTitle(e.target.value), placeholder: "e.g. Tuesday Practice"  ,} )
+              )
+              , React.createElement('div', { className: "field",}
+                , React.createElement('label', { className: "field-label",}, "Type")
+                , React.createElement('div', { className: "chip-row",}
+                  , ["practice", "game", "other"].map((t) => (
+                    React.createElement('button', { key: t, className: `chip ${newEventType === t ? "active" : ""}`, disabled:eventWriting, onClick: () => setNewEventType(t),}, t[0].toUpperCase() + t.slice(1))
+                  ))
+                )
+              )
+              , React.createElement('div', { style: { display: "flex", gap: 8, flexWrap: "wrap" },}
+                , React.createElement('div', { className: "field", style: { flex: 1, minWidth: 130 },}
+                  , React.createElement('label', { className: "field-label",}, "Date")
+                  , React.createElement('input', { className: "text-input", type: "date", disabled:eventWriting, value: newEventDate, onChange: (e) => setNewEventDate(e.target.value),} )
+                )
+                , React.createElement('div', { className: "field", style: { flex: 1, minWidth: 110 },}
+                  , React.createElement('label', { className: "field-label",}, "Time")
+                  , React.createElement('input', { className: "text-input", type: "time", disabled:eventWriting, value: newEventTime, onChange: (e) => setNewEventTime(e.target.value),} )
+                )
+              )
+              , React.createElement('div', { className: "field",}
+                , React.createElement('label', { className: "field-label",}, "Location (optional)" )
+                , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
+              )
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||eventWriting||courtBusy||mediaBusy||scheduleHere!=="ok", onClick: createEvent,}, eventWriting ? "Creating…" : "Create Event")
+            )
+          )
+
+          , scheduleHere === "loading" && React.createElement('div', { className: "loading-row",}, "Loading events…" )
+          , ["error", "partial", "denied","refreshing"].includes(scheduleHere) && (
+            React.createElement('div', { className: "lock-note", role: "status", style: { marginTop: 10 },}
+              , scheduleHere === "denied" ? "Your access to this team couldn't be confirmed." : scheduleHere === "partial" ? "Your answers couldn't be loaded." : scheduleHere==="refreshing"?"Checking connection and schedule…":upcomingEvents.length?"Couldn't refresh the schedule. Last confirmed view only.": "Couldn't load the schedule."
+              , scheduleRead.confirmedAt&&["error","refreshing"].includes(scheduleHere)?React.createElement('div',{className:"lock-note"},"Last confirmed ",new Date(scheduleRead.confirmedAt).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"}),". Refresh before answering or changing events."):null
+              , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: loadEvents,}, "Try Again")
+            )
+          )
+          , scheduleHere==="ok"&&upcomingEvents.some(e=>e.event_type==="game")&&!courtFresh&&React.createElement('div',{className:"lock-note",role:"status"},"Court details couldn't be verified. ",React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:loadEvents},"Refresh Court Details"))
+          , courtFresh&&upcomingEvents.some(e=>e.event_type==="game")&&!mediaFresh&&React.createElement('div',{className:"lock-note",role:"status"},"Watch links couldn't be verified. ",React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:loadEvents},"Refresh Watch Links"))
+          , scheduleHere === "ok" && upcomingEvents.filter(ev=>ev.id!==familyPassEvent?.id).length === 0 && React.createElement('div', { className: "lock-note", style: { marginTop: 10 },}, familyPassEvent?"No other upcoming events.":"No upcoming events.")
+
+          , React.createElement('div', { className: "event-list",}
+            , upcomingEvents.filter(ev=>ev.id!==familyPassEvent?.id).map((ev) => {
+              const rsvp = rsvpMap[ev.id] || { yes: null, no: null, mine: null };
+              const saving = rsvpSave[`${userId}:${ev.id}`] || {};
+              return (
+                React.createElement('div', { key: ev.id, className: "event-row",}
+                  , React.createElement('div', { className: "event-row-top",}
+                    , React.createElement('div', null
+                      , React.createElement('div', { className: "event-title",}, ev.title, " " , React.createElement('span', { className: `pill event-type-${ev.event_type}`,}, ev.event_type))
+                      , React.createElement('div', { className: "event-meta",}
+                        , new Date(ev.start_time).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
+                        , ev.location ? ` · ${ev.location}` : ""
+                      )
+                    )
+                    , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", disabled:scheduleHere!=="ok", title: "Delete event" , "aria-label": `Delete ${ev.title}`, onClick: () => { setDeleteNote(""); setDeletingEventId(ev.id); },}, "×")
+                  )
+                  , React.createElement('div', { className: "event-rsvp-row",}
+                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes === null ? "–" : rsvp.yes, ")")
+                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no === null ? "–" : rsvp.no, ")")
+                  )
+                  , (()=>{const ce=courtFresh?courtRead.rows.find(x=>x.id===ev.id):null;const d=courtChange.record(ev.id);
+                    if(ev.event_type!=="game")return null;
+                    return React.createElement('div',{className:"court-detail",style:{marginTop:8}},
+                      ce?.court_note&&React.createElement('div',{className:"lock-note",style:{overflowWrap:"anywhere"}},"Court update: ",ce.court_note),
+                      activeTeam?.role==="coach"&&courtFresh&&ce&&!d&&React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:courtBusy||mediaBusy||eventWriting||busy,onClick:()=>courtChange.open(ev.id)},"Change Court"),
+                      d&&courtFresh&&React.createElement('div',{className:"new-group-form",style:{marginTop:8}},
+                        React.createElement('label',{className:"field-label"},"New court",React.createElement('input',{className:"text-input",value:d.court,maxLength:50,disabled:courtChange.pending(ev.id)||["applied","rejected","stale"].includes(d.state),onChange:e=>courtChange.set(ev.id,"court",e.target.value)})),
+                        React.createElement('label',{className:"field-label"},"Team-only note (optional)",React.createElement('textarea',{className:"text-input",value:d.note,maxLength:240,disabled:courtChange.pending(ev.id)||["applied","rejected","stale"].includes(d.state),onChange:e=>courtChange.set(ev.id,"note",e.target.value)})),
+                        d.review&&d.state==="review"&&React.createElement('div',{className:"lock-note"},"Before: ",d.event.location||"No court"," • After: ",d.review.court),
+                        d.notice&&React.createElement('div',{className:"lock-note",role:"status"},d.notice),
+                        React.createElement('div',{style:{display:"flex",gap:8,flexWrap:"wrap"}},
+                          ["edit","review"].includes(d.state)&&React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:!validCourtDraft(d),onClick:()=>courtChange.review(ev.id)},"Review Change"),
+                          d.state==="review"&&React.createElement('button',{className:"small-btn add",style:{minHeight:44},onClick:()=>courtChange.confirm(ev.id)},"Post Court Change"),
+                          d.state==="unknown"&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:()=>courtChange.check(ev.id)},"Check Status"),
+                          !courtChange.pending(ev.id)&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:()=>courtChange.cancel(ev.id)},["applied","rejected","stale"].includes(d.state)?"Close":"Cancel")
+                        )
+                      )
+                    );
+                  })()
+                  , (()=>{const me=mediaFresh?mediaRead.rows.find(x=>x.id===ev.id):null;if(!me||ev.event_type!=="game")return null;return React.createElement(React.Fragment,null
+                  , ev.event_type==="game" && mediaFresh && mediaFields.some(field=>safeGameMediaURL(me[field])) && React.createElement('div',{className:"schedule-media-actions"},mediaFields.map(field=>safeGameMediaURL(me[field])&&React.createElement('a',{key:field,className:"small-btn",href:me[field],target:"_blank",rel:"noopener noreferrer",referrerPolicy:"no-referrer"},mediaLabel(field))))
+                  , mediaFresh && activeTeam?.role==="coach" && ev.event_type==="game" && me.court_revision && !courtChange.record(ev.id) && !mediaChange.record(ev.id) && React.createElement('div',{className:"schedule-media-actions schedule-media-edit"},mediaFields.map(field=>React.createElement('button',{key:field,className:"small-btn",disabled:!mediaFresh||eventWriting||busy||courtBusy||mediaBusy,onClick:()=>mediaChange.open(ev.id,field)},"Edit "+mediaLabel(field))))
+                  , mediaFresh && activeTeam?.role==="coach" && mediaChange.record(ev.id) && (()=>{const d=mediaChange.record(ev.id),label=mediaLabel(d.field),locked=!mediaFresh||mediaChange.pending(ev.id)||eventWriting||busy||courtBusy;
+                    return React.createElement('div',{className:"new-group-form"}
+                      , React.createElement('div',{className:"field-label"},label," · ",activeTeam.team.name)
+                      , React.createElement('label',{className:"field-label"},label+" URL",React.createElement('input',{className:"text-input",type:"url",value:d.value,maxLength:2048,disabled:locked||!["edit","review"].includes(d.state),onChange:e=>mediaChange.set(ev.id,e.target.value)}))
+                      , ["edit","review"].includes(d.state)&&d.value&&!safeGameMediaURL(d.value)&&React.createElement('div',{className:"lock-note"},"Enter a valid HTTPS link.")
+                      , ["edit","review"].includes(d.state)&&React.createElement('button',{className:"small-btn",disabled:locked||!safeGameMediaURL(d.value)||d.value===d.event[d.field],onClick:()=>mediaChange.review(ev.id)},"Review link")
+                      , ["edit","review"].includes(d.state)&&d.event[d.field]!==null&&React.createElement('button',{className:"small-btn",disabled:locked,onClick:()=>mediaChange.review(ev.id,true)},"Review removal")
+                      , d.review&&d.state==="review"&&React.createElement('div',{className:"card"}
+                        , React.createElement('div',{className:"lock-note"},label,": ",d.review.value===null?"Remove existing link":"Replace with the link above")
+                        , React.createElement('button',{className:"generate-btn",disabled:locked,onClick:()=>mediaChange.confirm(ev.id)},"Post link change")
+                      )
+                      , d.notice&&React.createElement('div',{className:"lock-note",role:"status"},d.notice)
+                      , d.state==="unknown"&&React.createElement('button',{className:"small-btn",disabled:!mediaFresh,onClick:()=>mediaChange.check(ev.id)},"Check link change")
+                      , !mediaChange.pending(ev.id)&&React.createElement('button',{className:"small-btn",onClick:()=>mediaChange.cancel(ev.id)},"Close link editor")
+                    );})()
+
+                  );})()
+                  , (saving.saving || saving.note) && React.createElement('div', { className: saving.note ? "error-text" : "lock-note", role: "status", style: { marginTop: 6 },}, saving.note || "Saving…")
+                  , deletingEventId === ev.id && (
+                    React.createElement('div', { style: { marginTop: 10 },}
+                      , React.createElement('div', { className: "lock-note", style: { marginBottom: 8, overflowWrap: "anywhere" },}, `Delete "${ev.title}"? Everyone's answers for it go too. This can't be undone.`)
+                      , React.createElement('div', { style: { display: "flex", gap: 8 },}
+                        , React.createElement('button', { className: "small-btn danger", style: { minHeight: 44 }, disabled: busy||courtBusy||mediaBusy||scheduleHere!=="ok", onClick: () => deleteEvent(ev.id),}, busy ? "Deleting…" : "Yes, Delete")
+                        , React.createElement('button', { className: "small-btn", style: { minHeight: 44 }, disabled: busy, onClick: () => setDeletingEventId(null),}, "Keep")
+                      )
+                      , deleteNote && React.createElement('div', { className: "error-text", role: "alert",}, deleteNote)
+                    )
+                  )
+                )
+              );
+            })
+          )
+        )
+      )
+
+      , activeTeamId&&React.createElement(RecentReplayPanel,{teamId:activeTeamId,userId,role:activeTeam?.role,visit,
+          ready:scheduleHere==="ok",scheduleStatus:scheduleHere,canAct:canActSchedule,otherBusy:courtBusy||mediaBusy||busy||eventWriting})
+  );
+
+  if(coachScheduleOnly){
+    if(!teamsLoaded)return React.createElement('div',{className:"loading-row"},"Checking coach access…");
+    if(activeTeamId!==coachScheduleTeamId||activeTeam?.role!=="coach"||scheduleHere==="denied")return React.createElement('div',{className:"card lock-card"},
+      React.createElement('div',{className:"lock-title"},"Schedule access unavailable"),
+      React.createElement('div',{className:"lock-body"},"No other team was opened. Check your connection or return to Coach HQ."),
+      React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:()=>setCoachRouteRetry(n=>n+1)},"Check access again"));
+    return React.createElement('section',{className:"groups-shell coach-schedule-route","aria-label":"Coach Schedule"},
+      React.createElement('div',{className:"card"},React.createElement('div',{className:"field-label"},"Coach HQ · Schedule"),
+        React.createElement('div',{className:"athlete-hero-hook"},activeTeam.team.name)),
+      renderTeamSchedule());
+  }
 
   if (!teamsLoaded) return React.createElement('div', { className: "loading-row",}, "Loading your teams…"  );
 
@@ -3582,177 +3792,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
         )
       )
 
-      , activeTeamId && (
-        React.createElement('div', { className: "card",}
-          , React.createElement('div', { style: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8 },}
-            , React.createElement('div', { className: "field-label", style: { marginBottom: 0 },}, "Upcoming Events" )
-            , _optionalChain([activeTeam, 'optionalAccess', _36 => _36.role]) === "coach" && (
-              React.createElement('div', { style: { display: "flex", gap: 8 },}
-                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere!=="ok"||eventWriting||courtBusy||mediaBusy, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
-                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere!=="ok"||eventWriting||courtBusy||mediaBusy, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
-              )
-            )
-          )
-
-          , currentEventForm && scheduleHere!=="denied" && showBulkEvents && (
-            React.createElement('div', { className: "new-group-form", style: { marginTop: 12 },}
-              , React.createElement('div', { className: "lock-note", style: { marginBottom: 8 },}, "One event per line: "
-                    , React.createElement('b', null, "Title | Type | Date | Time | Location"        ), " — Type is practice, game, or other. Location is optional."
-                , React.createElement('br', null ), "Example: " , React.createElement('span', { style: { fontFamily: "monospace" },}, "vs Eagles | game | 2026-08-15 | 10:00 | Lincoln Gym"          )
-              )
-              , React.createElement('textarea', { className: "text-input", style: { minHeight: 110, fontFamily: "monospace", fontSize: 12 }, disabled:eventWriting, value: bulkEventsText, onChange: (e) => setBulkEventsText(e.target.value), placeholder: "vs Eagles | game | 2026-08-15 | 10:00 | Lincoln Gym\nTuesday Practice | practice | 2026-08-18 | 18:00 | Home Court",} )
-              , bulkEventsErrors.length > 0 && (
-                React.createElement('div', { className: "error-text",}
-                  , bulkEventsErrors.map((e, i) => React.createElement('div', { key: i,}, e))
-                )
-              )
-              , React.createElement('button', { className: "generate-btn", disabled: busy||eventWriting||courtBusy||mediaBusy||scheduleHere!=="ok", onClick: importBulkEvents,}, eventWriting ? "Importing…" : "Import Events")
-            )
-          )
-          , currentEventForm && scheduleHere!=="denied" && showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
-            React.createElement(CalendarUpload, { key: `${scheduleScope}:${visit}`, events: upcomingEvents, store: `calendar-imports:${userId}:${activeTeamId}`, disabled: busy || courtBusy || mediaBusy || scheduleHere !== "ok",
-              onRefresh: async () => {
-                if(!canActSchedule())return null;
-                const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
-                try {
-                  const r = await sb.from("team_events").select("id,team_id,title,event_type,start_time,location", { count: "exact" }).eq("team_id", activeTeamId).gte("start_time", since);
-                  return canActSchedule()&&!r.error && Array.isArray(r.data) && r.count === r.data.length&&r.data.every(e=>e.team_id===activeTeamId) ? r.data : null;
-                } catch (e) { return null; }
-              },
-              onAdd: async (rows) => {
-                if(courtBusy||mediaBusy)return "Finish the current game update before adding events.";
-                setBusy(true);
-                const saved = await saveEvents(rows.map((r) => ({ team_id: activeTeamId, title: r.title, event_type: r.event_type, start_time: r.start_time, location: r.location, created_by: userId })));
-                setBusy(false);
-                if (saved.result !== "saved") return eventProblem(saved);
-                await latestLoadEvents.current();
-                return "";
-              },} )
-          )
-
-          , currentEventForm && scheduleHere!=="denied" && showNewEvent && (
-            React.createElement('div', { className: "new-group-form", style: { marginTop: 12 },}
-              , React.createElement('div', { className: "field",}
-                , React.createElement('label', { className: "field-label",}, "Title")
-                , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventTitle, onChange: (e) => setNewEventTitle(e.target.value), placeholder: "e.g. Tuesday Practice"  ,} )
-              )
-              , React.createElement('div', { className: "field",}
-                , React.createElement('label', { className: "field-label",}, "Type")
-                , React.createElement('div', { className: "chip-row",}
-                  , ["practice", "game", "other"].map((t) => (
-                    React.createElement('button', { key: t, className: `chip ${newEventType === t ? "active" : ""}`, disabled:eventWriting, onClick: () => setNewEventType(t),}, t[0].toUpperCase() + t.slice(1))
-                  ))
-                )
-              )
-              , React.createElement('div', { style: { display: "flex", gap: 8, flexWrap: "wrap" },}
-                , React.createElement('div', { className: "field", style: { flex: 1, minWidth: 130 },}
-                  , React.createElement('label', { className: "field-label",}, "Date")
-                  , React.createElement('input', { className: "text-input", type: "date", disabled:eventWriting, value: newEventDate, onChange: (e) => setNewEventDate(e.target.value),} )
-                )
-                , React.createElement('div', { className: "field", style: { flex: 1, minWidth: 110 },}
-                  , React.createElement('label', { className: "field-label",}, "Time")
-                  , React.createElement('input', { className: "text-input", type: "time", disabled:eventWriting, value: newEventTime, onChange: (e) => setNewEventTime(e.target.value),} )
-                )
-              )
-              , React.createElement('div', { className: "field",}
-                , React.createElement('label', { className: "field-label",}, "Location (optional)" )
-                , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
-              )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||eventWriting||courtBusy||mediaBusy||scheduleHere!=="ok", onClick: createEvent,}, eventWriting ? "Creating…" : "Create Event")
-            )
-          )
-
-          , scheduleHere === "loading" && React.createElement('div', { className: "loading-row",}, "Loading events…" )
-          , ["error", "partial", "denied","refreshing"].includes(scheduleHere) && (
-            React.createElement('div', { className: "lock-note", role: "status", style: { marginTop: 10 },}
-              , scheduleHere === "denied" ? "Your access to this team couldn't be confirmed." : scheduleHere === "partial" ? "Your answers couldn't be loaded." : scheduleHere==="refreshing"?"Checking connection and schedule…":upcomingEvents.length?"Couldn't refresh the schedule. Last confirmed view only.": "Couldn't load the schedule."
-              , scheduleRead.confirmedAt&&["error","refreshing"].includes(scheduleHere)?React.createElement('div',{className:"lock-note"},"Last confirmed ",new Date(scheduleRead.confirmedAt).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"}),". Refresh before answering or changing events."):null
-              , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: loadEvents,}, "Try Again")
-            )
-          )
-          , scheduleHere==="ok"&&upcomingEvents.some(e=>e.event_type==="game")&&!courtFresh&&React.createElement('div',{className:"lock-note",role:"status"},"Court details couldn't be verified. ",React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:loadEvents},"Refresh Court Details"))
-          , courtFresh&&upcomingEvents.some(e=>e.event_type==="game")&&!mediaFresh&&React.createElement('div',{className:"lock-note",role:"status"},"Watch links couldn't be verified. ",React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:loadEvents},"Refresh Watch Links"))
-          , scheduleHere === "ok" && upcomingEvents.filter(ev=>ev.id!==familyPassEvent?.id).length === 0 && React.createElement('div', { className: "lock-note", style: { marginTop: 10 },}, familyPassEvent?"No other upcoming events.":"No upcoming events.")
-
-          , React.createElement('div', { className: "event-list",}
-            , upcomingEvents.filter(ev=>ev.id!==familyPassEvent?.id).map((ev) => {
-              const rsvp = rsvpMap[ev.id] || { yes: null, no: null, mine: null };
-              const saving = rsvpSave[`${userId}:${ev.id}`] || {};
-              return (
-                React.createElement('div', { key: ev.id, className: "event-row",}
-                  , React.createElement('div', { className: "event-row-top",}
-                    , React.createElement('div', null
-                      , React.createElement('div', { className: "event-title",}, ev.title, " " , React.createElement('span', { className: `pill event-type-${ev.event_type}`,}, ev.event_type))
-                      , React.createElement('div', { className: "event-meta",}
-                        , new Date(ev.start_time).toLocaleString([], { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })
-                        , ev.location ? ` · ${ev.location}` : ""
-                      )
-                    )
-                    , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", disabled:scheduleHere!=="ok", title: "Delete event" , "aria-label": `Delete ${ev.title}`, onClick: () => { setDeleteNote(""); setDeletingEventId(ev.id); },}, "×")
-                  )
-                  , React.createElement('div', { className: "event-rsvp-row",}
-                    , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes === null ? "–" : rsvp.yes, ")")
-                    , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no === null ? "–" : rsvp.no, ")")
-                  )
-                  , (()=>{const ce=courtFresh?courtRead.rows.find(x=>x.id===ev.id):null;const d=courtChange.record(ev.id);
-                    if(ev.event_type!=="game")return null;
-                    return React.createElement('div',{className:"court-detail",style:{marginTop:8}},
-                      ce?.court_note&&React.createElement('div',{className:"lock-note",style:{overflowWrap:"anywhere"}},"Court update: ",ce.court_note),
-                      activeTeam?.role==="coach"&&courtFresh&&ce&&!d&&React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:courtBusy||mediaBusy||eventWriting||busy,onClick:()=>courtChange.open(ev.id)},"Change Court"),
-                      d&&courtFresh&&React.createElement('div',{className:"new-group-form",style:{marginTop:8}},
-                        React.createElement('label',{className:"field-label"},"New court",React.createElement('input',{className:"text-input",value:d.court,maxLength:50,disabled:courtChange.pending(ev.id)||["applied","rejected","stale"].includes(d.state),onChange:e=>courtChange.set(ev.id,"court",e.target.value)})),
-                        React.createElement('label',{className:"field-label"},"Team-only note (optional)",React.createElement('textarea',{className:"text-input",value:d.note,maxLength:240,disabled:courtChange.pending(ev.id)||["applied","rejected","stale"].includes(d.state),onChange:e=>courtChange.set(ev.id,"note",e.target.value)})),
-                        d.review&&d.state==="review"&&React.createElement('div',{className:"lock-note"},"Before: ",d.event.location||"No court"," • After: ",d.review.court),
-                        d.notice&&React.createElement('div',{className:"lock-note",role:"status"},d.notice),
-                        React.createElement('div',{style:{display:"flex",gap:8,flexWrap:"wrap"}},
-                          ["edit","review"].includes(d.state)&&React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:!validCourtDraft(d),onClick:()=>courtChange.review(ev.id)},"Review Change"),
-                          d.state==="review"&&React.createElement('button',{className:"small-btn add",style:{minHeight:44},onClick:()=>courtChange.confirm(ev.id)},"Post Court Change"),
-                          d.state==="unknown"&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:()=>courtChange.check(ev.id)},"Check Status"),
-                          !courtChange.pending(ev.id)&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:()=>courtChange.cancel(ev.id)},["applied","rejected","stale"].includes(d.state)?"Close":"Cancel")
-                        )
-                      )
-                    );
-                  })()
-                  , (()=>{const me=mediaFresh?mediaRead.rows.find(x=>x.id===ev.id):null;if(!me||ev.event_type!=="game")return null;return React.createElement(React.Fragment,null
-                  , ev.event_type==="game" && mediaFresh && mediaFields.some(field=>safeGameMediaURL(me[field])) && React.createElement('div',{className:"schedule-media-actions"},mediaFields.map(field=>safeGameMediaURL(me[field])&&React.createElement('a',{key:field,className:"small-btn",href:me[field],target:"_blank",rel:"noopener noreferrer",referrerPolicy:"no-referrer"},mediaLabel(field))))
-                  , mediaFresh && activeTeam?.role==="coach" && ev.event_type==="game" && me.court_revision && !courtChange.record(ev.id) && !mediaChange.record(ev.id) && React.createElement('div',{className:"schedule-media-actions schedule-media-edit"},mediaFields.map(field=>React.createElement('button',{key:field,className:"small-btn",disabled:!mediaFresh||eventWriting||busy||courtBusy||mediaBusy,onClick:()=>mediaChange.open(ev.id,field)},"Edit "+mediaLabel(field))))
-                  , mediaFresh && activeTeam?.role==="coach" && mediaChange.record(ev.id) && (()=>{const d=mediaChange.record(ev.id),label=mediaLabel(d.field),locked=!mediaFresh||mediaChange.pending(ev.id)||eventWriting||busy||courtBusy;
-                    return React.createElement('div',{className:"new-group-form"}
-                      , React.createElement('div',{className:"field-label"},label," · ",activeTeam.team.name)
-                      , React.createElement('label',{className:"field-label"},label+" URL",React.createElement('input',{className:"text-input",type:"url",value:d.value,maxLength:2048,disabled:locked||!["edit","review"].includes(d.state),onChange:e=>mediaChange.set(ev.id,e.target.value)}))
-                      , ["edit","review"].includes(d.state)&&d.value&&!safeGameMediaURL(d.value)&&React.createElement('div',{className:"lock-note"},"Enter a valid HTTPS link.")
-                      , ["edit","review"].includes(d.state)&&React.createElement('button',{className:"small-btn",disabled:locked||!safeGameMediaURL(d.value)||d.value===d.event[d.field],onClick:()=>mediaChange.review(ev.id)},"Review link")
-                      , ["edit","review"].includes(d.state)&&d.event[d.field]!==null&&React.createElement('button',{className:"small-btn",disabled:locked,onClick:()=>mediaChange.review(ev.id,true)},"Review removal")
-                      , d.review&&d.state==="review"&&React.createElement('div',{className:"card"}
-                        , React.createElement('div',{className:"lock-note"},label,": ",d.review.value===null?"Remove existing link":"Replace with the link above")
-                        , React.createElement('button',{className:"generate-btn",disabled:locked,onClick:()=>mediaChange.confirm(ev.id)},"Post link change")
-                      )
-                      , d.notice&&React.createElement('div',{className:"lock-note",role:"status"},d.notice)
-                      , d.state==="unknown"&&React.createElement('button',{className:"small-btn",disabled:!mediaFresh,onClick:()=>mediaChange.check(ev.id)},"Check link change")
-                      , !mediaChange.pending(ev.id)&&React.createElement('button',{className:"small-btn",onClick:()=>mediaChange.cancel(ev.id)},"Close link editor")
-                    );})()
-
-                  );})()
-                  , (saving.saving || saving.note) && React.createElement('div', { className: saving.note ? "error-text" : "lock-note", role: "status", style: { marginTop: 6 },}, saving.note || "Saving…")
-                  , deletingEventId === ev.id && (
-                    React.createElement('div', { style: { marginTop: 10 },}
-                      , React.createElement('div', { className: "lock-note", style: { marginBottom: 8, overflowWrap: "anywhere" },}, `Delete "${ev.title}"? Everyone's answers for it go too. This can't be undone.`)
-                      , React.createElement('div', { style: { display: "flex", gap: 8 },}
-                        , React.createElement('button', { className: "small-btn danger", style: { minHeight: 44 }, disabled: busy||courtBusy||mediaBusy||scheduleHere!=="ok", onClick: () => deleteEvent(ev.id),}, busy ? "Deleting…" : "Yes, Delete")
-                        , React.createElement('button', { className: "small-btn", style: { minHeight: 44 }, disabled: busy, onClick: () => setDeletingEventId(null),}, "Keep")
-                      )
-                      , deleteNote && React.createElement('div', { className: "error-text", role: "alert",}, deleteNote)
-                    )
-                  )
-                )
-              );
-            })
-          )
-        )
-      )
-
-      , activeTeamId&&React.createElement(RecentReplayPanel,{teamId:activeTeamId,userId,role:activeTeam?.role,visit,
-          ready:scheduleHere==="ok",scheduleStatus:scheduleHere,canAct:canActSchedule,otherBusy:courtBusy||mediaBusy||busy||eventWriting})
+      , renderTeamSchedule()
       , activeTeamId && teamPlaysLoaded && teamPlays.length > 0 && (
         React.createElement('div', { className: "card",}
           , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Plays from Your Coach"   )
@@ -6962,6 +7002,7 @@ function App() {
 
   const [myTeams, setMyTeams] = useState([]); // [{ id, name, role, themeKey }]
   const [activeCoachTeamId, setActiveCoachTeamId] = useState(null);
+  const [coachScheduleRoute,setCoachScheduleRoute]=useState(null);
 
   // Per-team Coach HQ theme. Derived synchronously from myTeams (already
   // fetched once per session) — no separate loading state, no flash when
@@ -8571,6 +8612,8 @@ if (status !== "pending") {
           background-position: top left, top left, top left;
           background-size: 100% 100%, 100% 100%, 412.6px 74.8px;
         }
+        .coach-schedule-container .card { animation: none !important; }
+        .coach-schedule-route .small-btn:not(.danger), .coach-schedule-route .rsvp-btn { min-height:44px; }
         .role-coach .card { background: #1B1F23; border: 1px solid #2E3438; border-radius: 8px; }
         .role-coach .card, .role-coach .day-col, .role-coach .palette-item, .role-coach .lib-row { border-style: dashed; }
         .role-coach .field-label { color: var(--accent); }
@@ -10401,7 +10444,7 @@ if (status !== "pending") {
                   , React.createElement('button', { className: "quick-action-btn", onClick: () => setTab("library"),}
                     , React.createElement('span', { className: "quick-action-icon",}, React.createElement('i', { className: "fa-solid fa-plus",} )), React.createElement('span', null, "Add Drill" )
                   )
-                  , React.createElement('button', { className: "quick-action-btn", onClick: () => setTab("builder"),}
+                  , React.createElement('button', { className: "quick-action-btn", onClick: () => {setCoachScheduleRoute(gSession?.user?.id&&activeCoachTeam?.role==="coach"?{actor:gSession.user.id,team:activeCoachTeamId}:null);setTab("coachschedule");},}
                     , React.createElement('span', { className: "quick-action-icon",}, React.createElement('i', { className: "fa-solid fa-calendar-days",} )), React.createElement('span', null, "Schedule Event" )
                   )
                   , React.createElement('button', { className: "quick-action-btn", onClick: () => goSection("groups", "groups"),}
@@ -11734,6 +11777,12 @@ if (status !== "pending") {
           )
         )
 
+        , section === "coach" && tab === "coachschedule" && (
+          React.createElement('div',{className:"coach-schedule-container"},
+            coachScheduleRoute&&gSession?.user?.id===coachScheduleRoute.actor&&activeCoachTeamId===coachScheduleRoute.team
+              ?React.createElement(GroupsHub,{key:JSON.stringify([coachScheduleRoute.actor,coachScheduleRoute.team]),session:gSession,onSignOut:()=>sb.auth.signOut(),initialView:"coachschedule",coachScheduleTeamId:coachScheduleRoute.team})
+              :React.createElement('div',{className:"card lock-card"},React.createElement('div',{className:"lock-title"},"Select a coaching team"),React.createElement('div',{className:"lock-body"},"Return to Coach HQ and select a team you coach. No other team's schedule has been opened.")))
+        )
         , section === "groups" && (
           React.createElement('div', { className: "form-wrap",}
             , React.createElement(GroupsTab, { onSignedUp: () => goSection("home"), initialView: tab,} )
