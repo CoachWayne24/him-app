@@ -7288,6 +7288,22 @@ function App() {
   const [planCompleted, setPlanCompleted] = useState(false);
   const [celebration, setCelebration] = useState(null);
   const [runnerDrills, setRunnerDrills] = useState(null);
+  // Unsaved training drafts are only visible to the device profile that created them.
+  // Keep drafts in this app session, not in shared storage; old async callbacks are fenced.
+  const trainingDrafts=useRef(new Map());
+  const trainingDraftVisit=useRef({id:null,serial:0});
+  if(trainingDraftVisit.current.id!==activeProfileId)trainingDraftVisit.current={id:activeProfileId,serial:trainingDraftVisit.current.serial+1};
+  const selectTrainingDraft=(nextId)=>{
+    if(!nextId||nextId===activeProfileId)return;
+    if(activeProfileId)trainingDrafts.current.set(activeProfileId,{position,level,ageGroup,goal,focus,equipment,minutesTarget,manualPicks,plan,planTitle,summary,notesById,planSaved,planCompleted});
+    trainingDraftVisit.current={id:nextId,serial:trainingDraftVisit.current.serial+1};
+    const next=trainingDrafts.current.get(nextId)||{position:"Guard",level:1,ageGroup:"youth",goal:"",focus:["ballhandling","shooting"],equipment:"hoop",minutesTarget:20,manualPicks:[],plan:null,planTitle:"",summary:"",notesById:{},planSaved:false,planCompleted:false};
+    setPosition(next.position);setLevel(next.level);setAgeGroup(next.ageGroup);setGoal(next.goal);setFocus(next.focus);setEquipment(next.equipment);setMinutesTarget(next.minutesTarget);setManualPicks(next.manualPicks);
+    setPlan(next.plan);setPlanTitle(next.planTitle);setSummary(next.summary);setNotesById(next.notesById);setPlanSaved(next.planSaved);setPlanCompleted(next.planCompleted);
+    // A live runner/celebration is never resumed or exposed for another profile.
+    setRunnerDrills(null);setCelebration(null);setLoading(false);setError("");
+  };
+
 
   const [savedPlans, setSavedPlans] = useState([]);
   const [fromCoachCount, setFromCoachCount] = useState(null);
@@ -8140,6 +8156,7 @@ if (status !== "pending") {
   }, [activeProfileId, pKey, playerLoadTry]);
 
   const switchProfile = async (id) => {
+    selectTrainingDraft(id);
     setActiveProfileId(id);
     try { await window.storage.set("device-profiles", JSON.stringify({ profiles: deviceProfiles, activeId: id })); } catch (e67) {}
   };
@@ -8169,6 +8186,7 @@ if (status !== "pending") {
     const newProfile = { id: uid(), brand: newProfileBrand, label: newProfileName.trim() || (newProfileBrand === "her" ? "Her" : "Him") };
     const next = [...deviceProfiles, newProfile];
     setDeviceProfiles(next);
+    selectTrainingDraft(newProfile.id);
     setActiveProfileId(newProfile.id);
     setShowAddProfile(false);
     setNewProfileName("");
@@ -8182,6 +8200,7 @@ if (status !== "pending") {
     const newProfile = { id: uid(), brand: currentBrand, label: newQuickPlayerName.trim() || (currentBrand === "her" ? "Her" : "Him") };
     const next = [...deviceProfiles, newProfile];
     setDeviceProfiles(next);
+    selectTrainingDraft(newProfile.id);
     setActiveProfileId(newProfile.id);
     setShowAddPlayerQuick(false);
     setNewQuickPlayerName("");
@@ -8951,15 +8970,18 @@ if (status !== "pending") {
 
   /* ---------------- generate ---------------- */
   const generateAuto = useCallback(async () => {
+    const visit=trainingDraftVisit.current;
     if (focus.length === 0) { setError("Pick at least one focus area."); return; }
     setError(""); setLoading(true); setPlan(null); setPlanSaved(false); setPlanCompleted(false);
     const pool = getPool(ageGroup);
     const drills = autoBuildPlan({ pool, level, focus, equipment, minutesTarget });
     try {
       const ai = await fetchCoachingNotes({ position, level, ageGroup, focus, goal, drills });
+      if(trainingDraftVisit.current!==visit)return;
       const noteMap = {}; (ai.notes || []).forEach((n) => (noteMap[n.id] = n.note));
       setNotesById(noteMap); setPlanTitle(ai.planTitle || "Today's Session"); setSummary(ai.summary || "");
     } catch (e96) {
+      if(trainingDraftVisit.current!==visit)return;
       setNotesById({}); setPlanTitle("Today's Session");
       setSummary("Quality reps beat rushed volume. Show up, even for five minutes — consistency is what builds skill.");
     }
@@ -8967,6 +8989,7 @@ if (status !== "pending") {
   }, [library, previewTier, isAdmin, position, level, ageGroup, focus, equipment, minutesTarget, goal]);
 
   const buildManual = async (withAi) => {
+    const visit=trainingDraftVisit.current;
     if (manualPicks.length === 0) { setError("Add at least one drill to your plan."); return; }
     setError(""); setPlanSaved(false); setPlanCompleted(false);
     if (!withAi) {
@@ -8975,9 +8998,10 @@ if (status !== "pending") {
     setLoading(true);
     try {
       const ai = await fetchCoachingNotes({ position, level, ageGroup, focus: [], goal, drills: manualPicks });
+      if(trainingDraftVisit.current!==visit)return;
       const noteMap = {}; (ai.notes || []).forEach((n) => (noteMap[n.id] = n.note));
       setNotesById(noteMap); setPlanTitle(ai.planTitle || "My Custom Session"); setSummary(ai.summary || "");
-    } catch (e97) { setNotesById({}); setPlanTitle("My Custom Session"); setSummary(""); }
+    } catch (e97) { if(trainingDraftVisit.current!==visit)return;setNotesById({}); setPlanTitle("My Custom Session"); setSummary(""); }
     setPlan(manualPicks); setLoading(false);
   };
 
