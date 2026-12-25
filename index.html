@@ -2008,6 +2008,111 @@ async function readRsvpTotals(teamId, eventIds) {
   } catch (e) { return null; }
 }
 
+const courtControl=x=>/[\x00-\x1f\x7f]/.test(x);
+const courtDenied=r=>r?.status===401||r?.status===403||["42501","PGRST301","PGRST302"].includes(r?.error?.code);
+const courtFields=(x,keys)=>!!x&&typeof x==="object"&&!Array.isArray(x)&&Object.keys(x).length===keys.length&&keys.every(k=>Object.prototype.hasOwnProperty.call(x,k));
+const courtRevision=x=>typeof x==="string"&&/^(0|[1-9][0-9]{0,18})$/.test(x)&&BigInt(x)<=9223372036854775807n;
+const courtNormalize=x=>String(x??"").trim().replace(/\s+/g," ");
+const validCourtDraft=a=>!!a&&typeof a.court==="string"&&!courtControl(a.court)&&courtNormalize(a.court).length>0&&courtNormalize(a.court).length<=50&&
+ courtNormalize(a.court).toLowerCase()!==courtNormalize(a.event.location).toLowerCase()&&typeof a.note==="string"&&!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(a.note)&&a.note.trim().length<=240;
+function decodeCourtReceipt(r,a){
+ if(courtDenied(r))return "denied";
+ const d=r?.data,b=a.review;
+ if(r?.error||!b||!courtFields(d,["team_id","viewer_id","role","event_id","attempt_id","expected_revision","outcome","event"])||d.team_id!==a.team||d.viewer_id!==a.user||d.role!=="coach"||d.event_id!==a.event.id||d.attempt_id!==a.attempt||d.expected_revision!==b.expected)return "unknown";
+ if(d.outcome==="rejected"&&d.event===null)return "rejected";
+ const e=d.event;
+ if(d.outcome!=="applied"||!courtFields(e,["id","team_id","title","event_type","start_time","location","court_note","court_revision"])||e.id!==a.event.id||e.team_id!==a.team||e.title!==a.event.title||e.event_type!=="game"||typeof e.start_time!=="string"||!Number.isFinite(Date.parse(e.start_time))||Date.parse(e.start_time)!==Date.parse(a.event.start_time)||e.location!==b.court||e.court_note!==b.note||!courtRevision(e.court_revision)||e.court_revision===null||BigInt(e.court_revision)<=BigInt(b.expected))return "unknown";
+ return "applied";
+}
+function useNativeCourtChange(sb,user,team,role,schedule){
+ const owner=useRef({user,scope:null,visit:0,records:new Map()}),mounted=useRef(true),active=useRef(null),[,render]=useState(0);
+ useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;owner.current.records.clear();};},[]);
+ if(owner.current.user!==user)owner.current={user,scope:null,visit:owner.current.visit+1,records:new Map()};
+ const s=owner.current,key=user&&team&&role==="coach"?JSON.stringify([user,team]):null;
+ const pending=a=>["sending","unknown","checking"].includes(a?.state);
+ if(s.scope!==key){
+  const previous=s.records.get(s.scope);
+  if(previous)for(const [id,a] of previous)if(!pending(a))previous.delete(id);
+  s.scope=key;s.visit++;
+ }
+ if(user&&team&&(role!=="coach"||schedule.status==="denied"))s.records.delete(JSON.stringify([user,team]));
+ let records=key?s.records.get(key):null;
+ if(key&&!records&&schedule.status!=="denied"){records=new Map();s.records.set(key,records);}
+ const visit=s.visit;active.current={key,records,schedule};
+ const current=()=>mounted.current&&owner.current===s&&s.scope===key&&s.visit===visit&&!!records&&s.records.get(key)===records;
+ const owns=a=>mounted.current&&owner.current===s&&s.records.get(key)===records&&records?.get(a.event.id)===a;
+ const update=()=>{if(mounted.current)render(v=>v+1);};
+ const fresh=()=>current()&&active.current.schedule.canAct();
+ const live=id=>active.current.schedule.events.find(e=>e.id===id&&e.team_id===team&&e.event_type==="game"&&e.court_revision!==null&&courtRevision(e.court_revision));
+ const matches=(a,e)=>e&&e.id===a.event.id&&e.court_revision===a.event.court_revision&&e.location===a.event.location&&e.start_time===a.event.start_time&&e.title===a.event.title&&e.court_note===a.event.court_note;
+ const open=id=>{
+  if(!fresh()||pending(records.get(id))||[...records.values()].some(a=>!["applied","rejected","stale"].includes(a.state)))return;
+  const e=live(id);if(!e)return;
+  records.set(id,{user,team,event:{...e},court:e.location??"",note:"",review:null,state:"edit",notice:""});update();
+ };
+ const set=(id,k,v)=>{
+  const a=records?.get(id);if(!current()||!a||pending(a)||!["court","note"].includes(k))return;
+  a[k]=v;a.review=null;a.state="edit";a.notice="";update();
+ };
+ const review=id=>{
+  const a=records?.get(id);if(!fresh()||!a||pending(a)||!validCourtDraft(a))return;
+  if(!matches(a,live(id))){a.state="stale";a.review=null;a.notice="Game changed. Reopen to review the current court.";update();return;}
+  a.review={expected:a.event.court_revision,court:courtNormalize(a.court),note:a.note.trim()||null};
+  a.state="review";a.notice="";update();
+ };
+ const finish=async(a,r)=>{
+  if(!owns(a))return;
+  if(!current()||!active.current.schedule.canRead()){a.state="unknown";a.notice="Change not confirmed. Check status before posting again.";update();return;}
+  const result=decodeCourtReceipt(r,a);
+  if(result==="applied"||result==="rejected"){
+   a.state=result;a.notice=result==="applied"?"Court change confirmed.":"Court change rejected. Reopen and review the latest court.";
+   if(active.current.key===key&&active.current.records===records){const p=active.current.schedule.loadEvents();update();await p;}else update();
+  }else{a.state="unknown";a.notice="Court change not confirmed. Check status before posting again.";update();if(result==="denied"&&active.current.key===key&&active.current.records===records)await active.current.schedule.loadEvents();}
+ };
+ const confirm=async(id)=>{
+  const a=records?.get(id);if(!fresh()||a?.state!=="review"||!a.review)return;
+  if(!matches(a,live(id))){a.state="stale";a.review=null;a.notice="Game changed. Reopen to review the current court.";update();return;}
+  a.state="sending";a.attempt=crypto.randomUUID();a.notice="Checking coach access…";update();
+  const authorized=await confirmCoach(team,user);
+  if(!owns(a))return;
+  if(authorized!==true||!fresh()||!matches(a,live(id))){a.state="rejected";a.notice="Court change not sent. Recheck coach access and the current game.";update();return;}
+  a.notice="Posting court change…";update();
+  let r;try{r=await sb.rpc("review_post_court_change_v1",{_team_id:team,_event_id:id,_expected_revision:a.review.expected,_location:a.review.court,_team_only_note:a.review.note,_attempt_id:a.attempt});}catch{r=null}
+  await finish(a,r);
+ };
+ const check=async(id)=>{
+  const a=records?.get(id);if(!fresh()||a?.state!=="unknown")return;
+  a.state="checking";a.notice="Checking court change…";update();
+  const authorized=await confirmCoach(team,user);
+  if(!owns(a))return;
+  if(authorized!==true||!fresh()){a.state="unknown";a.notice="Could not verify coach access. Check status after refreshing.";update();return;}
+  let r;try{r=await sb.rpc("review_court_change_receipt_v1",{_team_id:team,_event_id:id,_attempt_id:a.attempt});}catch{r=null}
+  await finish(a,r);
+ };
+ const cancel=id=>{if(current()&&!pending(records.get(id))){records.delete(id);update();}};
+ return{record:id=>current()?records?.get(id):null,pending:id=>pending(records?.get(id)),open,set,review,confirm,check,cancel};
+}
+
+
+function decodeCourtDetails(r,rows,team,user,role){
+ if(courtDenied(r))return {status:"denied"};
+ const d=r?.data,games=rows.filter(e=>e.event_type==="game");
+ if(r?.error||!courtFields(d,["team_id","viewer_id","role","complete","event_count","events"]))return {status:"error"};
+ if(d.team_id!==team||d.viewer_id!==user||d.role!==role)return {status:"denied"};
+ if(d.complete!==true||d.event_count!==games.length||!Array.isArray(d.events)||d.events.length!==games.length)return {status:"error"};
+ const map=new Map();
+ for(const e of d.events){
+  if(!courtFields(e,["id","team_id","title","event_type","start_time","location","court_revision","court_note"]))return {status:"error"};
+  if(e.team_id!==team)return {status:"denied"};
+  const orig=games.find(g=>g.id===e.id);
+  if(!orig||map.has(e.id)||e.title!==orig.title||e.event_type!=="game"||typeof e.start_time!=="string"||!Number.isFinite(Date.parse(e.start_time))||Date.parse(e.start_time)!==Date.parse(orig.start_time)||e.location!==orig.location)return {status:"error"};
+  if(role==="coach"?!courtRevision(e.court_revision):e.court_revision!==null)return {status:role==="coach"?"error":"denied"};
+  if(!(e.court_note===null||typeof e.court_note==="string"&&e.court_note.length<=240&&!/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(e.court_note)))return {status:"error"};
+  map.set(e.id,{court_revision:e.court_revision,court_note:e.court_note});
+ }
+ return {status:"ok",rows:rows.map(e=>map.has(e.id)?{...e,...map.get(e.id)}:e)};
+}
+
 function GroupsHub({ session, onSignOut, initialView }) {
   const [groupsView, setGroupsView] = useState(initialView === "parentview" ? "parentview" : "profile"); // "profile" | "chats" | "parentview"
   const [showParentView, setShowParentView] = useState(false);
@@ -2077,6 +2182,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const [scheduleRead, setScheduleRead] = useState({ scope: null, status: "loading" }); // "loading" | "ok" | "partial" | "error" | "denied"
   const scheduleShown = useRef(0); // the visit the events on screen belong to
   const scheduleTurn = useRef(0); // only the newest read may show its result
+  const [courtRead,setCourtRead]=useState({visit:null,turn:null,status:"loading",rows:[]});
+  const courtVerified=useRef(null);
   const [rsvpSave, setRsvpSave] = useState({}); // account + event -> { saving, note }
   const [deletingEventId, setDeletingEventId] = useState(null); // asking before a delete
   const [deleteNote, setDeleteNote] = useState("");
@@ -2154,6 +2261,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const loadEvents = useCallback(async () => {
     if (visit !== scheduleVisit.current.n) return; // an old copy of this function, from an earlier visit
     const turn = ++scheduleTurn.current;
+    courtVerified.current=null;
+    setCourtRead({visit,turn,status:"loading",rows:[]});
     const teamId = activeTeamId, scope = scheduleScope;
     if (scheduleShown.current !== visit) {
       // First read of this visit. Nothing from the last account, team or role stays, however the read goes.
@@ -2169,11 +2278,11 @@ function GroupsHub({ session, onSignOut, initialView }) {
     try {
       // Only events still shown (from 3 hours ago), so old seasons don't fill the server's row limit.
       const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
-      const ev = await sb.from("team_events").select("*", { count: "exact" }).eq("team_id", teamId).gte("start_time", since).order("start_time");
+      const ev = await sb.from("team_events").select("id,team_id,title,event_type,start_time,location", { count: "exact" }).eq("team_id", teamId).gte("start_time", since).order("start_time");
       if (turn !== scheduleTurn.current) return;
       if (refused(ev)) status = "denied";
       else if (complete(ev) && ev.data.every((e) => e.team_id === teamId)) {
-        evRows = ev.data;
+        evRows = ev.data.map(e=>({id:e.id,team_id:e.team_id,title:e.title,event_type:e.event_type,start_time:e.start_time,location:e.location}));
         status = "ok";
         const ids = evRows.map((e) => e.id);
         evRows.forEach((e) => { map[e.id] = { yes: null, no: null, mine: null }; });
@@ -2197,6 +2306,20 @@ function GroupsHub({ session, onSignOut, initialView }) {
     if (status === "denied") { setEvents([]); setRsvpMap({}); }
     else if (evRows) { setEvents(evRows); setRsvpMap(map); }
     setScheduleRead({ scope, visit, status });
+    // The companion detail read is independent of RSVP and cannot expose unverified notes.
+    if(status!=="ok"||visit!==scheduleVisit.current.n||turn!==scheduleTurn.current){setCourtRead({visit,turn,status:"held",rows:[]});return;}
+    const games=evRows.filter(e=>e.event_type==="game");
+    if(!games.length){setCourtRead({visit,turn,status:"ok",rows:[]});return;}
+    let detail;try{detail=await sb.rpc("review_pilot_court_details_v1",{_team_id:teamId,_event_ids:games.map(e=>e.id)});}catch(e){detail=null;}
+    if(visit!==scheduleVisit.current.n||turn!==scheduleTurn.current)return;
+    const decoded=decodeCourtDetails(detail,evRows,teamId,userId,activeTeam.role);
+    let who=null;try{who=await sb.auth.getUser();}catch(e){}
+    if(visit!==scheduleVisit.current.n||turn!==scheduleTurn.current)return;
+    if(decoded.status==="denied"||(who?.data?.user&&who.data.user.id!==userId)){
+      setEvents([]);setRsvpMap({});setScheduleRead({scope,visit,status:"denied"});setCourtRead({visit,turn,status:"denied",rows:[]});return;
+    }
+    if(decoded.status!=="ok"||who?.error||who?.data?.user?.id!==userId){setCourtRead({visit,turn,status:"held",rows:[]});return;}
+    courtVerified.current={visit,turn,rows:decoded.rows};setCourtRead({visit,turn,status:"ok",rows:decoded.rows});
   }, [scheduleScope, visit]);
   // Saves finish later, maybe after a switch. They always refresh whatever is on screen by then.
   const latestLoadEvents = useRef(loadEvents);
@@ -2257,6 +2380,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const eventProblem = (r) => (r.result === "unknown" ? "We couldn't confirm whether that saved. Check your connection, then tap the button again. It won't be added twice." : r.message || "That didn't save. Please try again.");
 
   const createEvent = async () => {
+    if(courtBusy)return;
     if(!currentEventForm||(scheduleHere==="loading"||scheduleHere==="denied")||visit!==scheduleVisit.current.n||eventWriter.current!==null)return;
     if (!newEventTitle.trim() || !newEventDate || !newEventTime || !activeTeamId) return;
     const operation={visit};eventWriter.current=operation;setEventWriting(true);
@@ -2276,6 +2400,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const importBulkEvents = async () => {
+    if(courtBusy)return;
     if(!currentEventForm||(scheduleHere==="loading"||scheduleHere==="denied")||visit!==scheduleVisit.current.n||eventWriter.current!==null)return;
     const lines = bulkEventsText.split("\n").map((l) => l.trim()).filter(Boolean);
     if (lines.length === 0) return;
@@ -2316,6 +2441,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const deleteEvent = async (eventId) => {
+    if(courtBusy)return;
     setBusy(true); setDeleteNote("");
     let gone = null;
     try {
@@ -2356,6 +2482,11 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const scheduleHere = scheduleScope && scheduleRead.scope === scheduleScope && scheduleRead.visit === visit ? scheduleRead.status : "loading";
   const upcomingEvents = (scheduleHere === "loading" || scheduleHere === "denied" ? [] : events).filter((e) => e.team_id === activeTeamId && new Date(e.start_time) >= new Date(Date.now() - 3 * 60 * 60 * 1000));
 
+  const canReadCourt=()=>visit===scheduleVisit.current.n&&scheduleVisit.current.scope===scheduleScope&&scheduleHere==="ok"&&courtVerified.current?.visit===visit&&courtVerified.current?.turn===scheduleTurn.current;
+  const courtFresh=canReadCourt()&&courtRead.visit===visit&&courtRead.turn===scheduleTurn.current&&courtRead.status==="ok";
+  const courtChange=useNativeCourtChange(sb,userId,activeTeamId,activeTeam?.role,{status:courtRead.visit===visit&&courtRead.status==="denied"?"denied":scheduleHere,
+    events:courtFresh?courtRead.rows:[],canRead:canReadCourt,canAct:()=>canReadCourt()&&!eventWriting&&eventWriter.current===null&&!busy,loadEvents:()=>latestLoadEvents.current()});
+  const courtBusy=upcomingEvents.some(e=>courtChange.record(e.id)&&!["applied","rejected","stale"].includes(courtChange.record(e.id).state));
   const [urgentBanner, setUrgentBanner] = useState(null);
   const loadUrgentBanner = useCallback(async () => {
     if (!activeTeamId || myGroupIds.size === 0) { setUrgentBanner(null); return; }
@@ -3144,8 +3275,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
             , React.createElement('div', { className: "field-label", style: { marginBottom: 0 },}, "Upcoming Events" )
             , _optionalChain([activeTeam, 'optionalAccess', _36 => _36.role]) === "coach" && (
               React.createElement('div', { style: { display: "flex", gap: 8 },}
-                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
-                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting||courtBusy, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting||courtBusy, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
               )
             )
           )
@@ -3162,19 +3293,20 @@ function GroupsHub({ session, onSignOut, initialView }) {
                   , bulkEventsErrors.map((e, i) => React.createElement('div', { key: i,}, e))
                 )
               )
-              , React.createElement('button', { className: "generate-btn", disabled: busy||eventWriting||scheduleHere==="loading"||scheduleHere==="denied", onClick: importBulkEvents,}, eventWriting ? "Importing…" : "Import Events")
+              , React.createElement('button', { className: "generate-btn", disabled: busy||eventWriting||courtBusy||scheduleHere==="loading"||scheduleHere==="denied", onClick: importBulkEvents,}, eventWriting ? "Importing…" : "Import Events")
             )
           )
           , currentEventForm && scheduleHere!=="denied" && showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
-            React.createElement(CalendarUpload, { key: `${scheduleScope}:${visit}`, events: upcomingEvents, store: `calendar-imports:${userId}:${activeTeamId}`, disabled: busy || scheduleHere !== "ok",
+            React.createElement(CalendarUpload, { key: `${scheduleScope}:${visit}`, events: upcomingEvents, store: `calendar-imports:${userId}:${activeTeamId}`, disabled: busy || courtBusy || scheduleHere !== "ok",
               onRefresh: async () => {
                 const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
                 try {
-                  const r = await sb.from("team_events").select("*", { count: "exact" }).eq("team_id", activeTeamId).gte("start_time", since);
+                  const r = await sb.from("team_events").select("id,team_id,title,event_type,start_time,location", { count: "exact" }).eq("team_id", activeTeamId).gte("start_time", since);
                   return !r.error && Array.isArray(r.data) && r.count === r.data.length ? r.data : null;
                 } catch (e) { return null; }
               },
               onAdd: async (rows) => {
+                if(courtBusy)return "Finish the court change before adding events.";
                 setBusy(true);
                 const saved = await saveEvents(rows.map((r) => ({ team_id: activeTeamId, title: r.title, event_type: r.event_type, start_time: r.start_time, location: r.location, created_by: userId })));
                 setBusy(false);
@@ -3212,7 +3344,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                 , React.createElement('label', { className: "field-label",}, "Location (optional)" )
                 , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
               )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||eventWriting||scheduleHere==="loading"||scheduleHere==="denied", onClick: createEvent,}, eventWriting ? "Creating…" : "Create Event")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||eventWriting||courtBusy||scheduleHere==="loading"||scheduleHere==="denied", onClick: createEvent,}, eventWriting ? "Creating…" : "Create Event")
             )
           )
 
@@ -3223,6 +3355,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
               , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: loadEvents,}, "Try Again")
             )
           )
+          , scheduleHere==="ok"&&upcomingEvents.some(e=>e.event_type==="game")&&!courtFresh&&React.createElement('div',{className:"lock-note",role:"status"},"Court details couldn't be verified. ",React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:loadEvents},"Refresh Court Details"))
           , scheduleHere === "ok" && upcomingEvents.length === 0 && React.createElement('div', { className: "lock-note", style: { marginTop: 10 },}, "No upcoming events.")
 
           , React.createElement('div', { className: "event-list",}
@@ -3245,12 +3378,31 @@ function GroupsHub({ session, onSignOut, initialView }) {
                     , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes === null ? "–" : rsvp.yes, ")")
                     , React.createElement('button', { className: `rsvp-btn no ${rsvp.mine === "no" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "no"),}, "No (" , rsvp.no === null ? "–" : rsvp.no, ")")
                   )
+                  , (()=>{const ce=courtFresh?courtRead.rows.find(x=>x.id===ev.id):null;const d=courtChange.record(ev.id);
+                    if(ev.event_type!=="game")return null;
+                    return React.createElement('div',{className:"court-detail",style:{marginTop:8}},
+                      ce?.court_note&&React.createElement('div',{className:"lock-note",style:{overflowWrap:"anywhere"}},"Court update: ",ce.court_note),
+                      activeTeam?.role==="coach"&&courtFresh&&ce&&!d&&React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:courtBusy||eventWriting||busy,onClick:()=>courtChange.open(ev.id)},"Change Court"),
+                      d&&courtFresh&&React.createElement('div',{className:"new-group-form",style:{marginTop:8}},
+                        React.createElement('label',{className:"field-label"},"New court",React.createElement('input',{className:"text-input",value:d.court,maxLength:50,disabled:courtChange.pending(ev.id)||["applied","rejected","stale"].includes(d.state),onChange:e=>courtChange.set(ev.id,"court",e.target.value)})),
+                        React.createElement('label',{className:"field-label"},"Team-only note (optional)",React.createElement('textarea',{className:"text-input",value:d.note,maxLength:240,disabled:courtChange.pending(ev.id)||["applied","rejected","stale"].includes(d.state),onChange:e=>courtChange.set(ev.id,"note",e.target.value)})),
+                        d.review&&d.state==="review"&&React.createElement('div',{className:"lock-note"},"Before: ",d.event.location||"No court"," • After: ",d.review.court),
+                        d.notice&&React.createElement('div',{className:"lock-note",role:"status"},d.notice),
+                        React.createElement('div',{style:{display:"flex",gap:8,flexWrap:"wrap"}},
+                          ["edit","review"].includes(d.state)&&React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:!validCourtDraft(d),onClick:()=>courtChange.review(ev.id)},"Review Change"),
+                          d.state==="review"&&React.createElement('button',{className:"small-btn add",style:{minHeight:44},onClick:()=>courtChange.confirm(ev.id)},"Post Court Change"),
+                          d.state==="unknown"&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:()=>courtChange.check(ev.id)},"Check Status"),
+                          !courtChange.pending(ev.id)&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:()=>courtChange.cancel(ev.id)},["applied","rejected","stale"].includes(d.state)?"Close":"Cancel")
+                        )
+                      )
+                    );
+                  })()
                   , (saving.saving || saving.note) && React.createElement('div', { className: saving.note ? "error-text" : "lock-note", role: "status", style: { marginTop: 6 },}, saving.note || "Saving…")
                   , deletingEventId === ev.id && (
                     React.createElement('div', { style: { marginTop: 10 },}
                       , React.createElement('div', { className: "lock-note", style: { marginBottom: 8, overflowWrap: "anywhere" },}, `Delete "${ev.title}"? Everyone's answers for it go too. This can't be undone.`)
                       , React.createElement('div', { style: { display: "flex", gap: 8 },}
-                        , React.createElement('button', { className: "small-btn danger", style: { minHeight: 44 }, disabled: busy, onClick: () => deleteEvent(ev.id),}, busy ? "Deleting…" : "Yes, Delete")
+                        , React.createElement('button', { className: "small-btn danger", style: { minHeight: 44 }, disabled: busy||courtBusy, onClick: () => deleteEvent(ev.id),}, busy ? "Deleting…" : "Yes, Delete")
                         , React.createElement('button', { className: "small-btn", style: { minHeight: 44 }, disabled: busy, onClick: () => setDeletingEventId(null),}, "Keep")
                       )
                       , deleteNote && React.createElement('div', { className: "error-text", role: "alert",}, deleteNote)
