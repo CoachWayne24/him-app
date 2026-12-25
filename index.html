@@ -6521,46 +6521,93 @@ function App() {
   const [activeLeaderboardTeamId, setActiveLeaderboardTeamId] = useState(null);
 
   const [showTeamCoaches, setShowTeamCoaches] = useState(false);
-  const [teamCoaches, setTeamCoaches] = useState([]);
-  const [teamCoachesLoading, setTeamCoachesLoading] = useState(false);
-  const [newCoachEmail, setNewCoachEmail] = useState("");
-  const [grantingCoach, setGrantingCoach] = useState(false);
-  const [grantCoachError, setGrantCoachError] = useState("");
-  useEffect(() => {
-    if (!showTeamCoaches || !supabaseReady || !gSession) return;
-    const coachTeams = myTeams.filter((t) => t.role === "coach");
-    if (coachTeams.length === 0) return;
-    const activeId = coachTeams.some((t) => t.id === activeCoachTeamId) ? activeCoachTeamId : coachTeams[0].id;
-    (async () => {
-      setTeamCoachesLoading(true);
-      try {
-        const { data } = await sb.rpc("get_team_coaches", { _team_id: activeId });
-        setTeamCoaches(data || []);
-      } catch (e40) { setTeamCoaches([]); }
-      setTeamCoachesLoading(false);
-    })();
-  }, [showTeamCoaches, activeCoachTeamId, myTeams, gSession]);
-  const grantCoachAccess = async (teamId) => {
-    if (!newCoachEmail.trim()) { setGrantCoachError("Enter an email first."); return; }
-    setGrantCoachError(""); setGrantingCoach(true);
-    try {
-      const { error } = await sb.rpc("grant_coach_role", { _team_id: teamId, _email: newCoachEmail.trim() });
-      if (error) throw error;
-      setNewCoachEmail("");
-      const { data } = await sb.rpc("get_team_coaches", { _team_id: teamId });
-      setTeamCoaches(data || []);
-    } catch (e) {
-      setGrantCoachError(e.message || "Couldn't add that coach.");
+  const contactKey=section==="coach"&&tab==="teamcoaches"&&actorId&&activeCoachTeamId&&isTeamCoach
+    ?JSON.stringify([actorId,activeCoachTeamId]):null;
+  const contactVisitRef=useRef({key:null,account:null});
+  if(contactVisitRef.current.key!==contactKey||contactVisitRef.current.account!==accountVisit)
+    contactVisitRef.current={key:contactKey,account:accountVisit,actor:actorId,team:activeCoachTeamId};
+  const contactVisit=contactVisitRef.current;
+  const [contactSnapshot,setContactSnapshot]=useState(null);
+  const contactReadTurn=useRef(0);
+  const [contactInput,setContactInput]=useState(null);
+  const [contactMessage,setContactMessage]=useState(null);
+  const contactChange=useRef(null);
+  const [grantingCoach,setGrantingCoach]=useState(false);
+  const currentContact=contactKey&&contactSnapshot?.visit===contactVisit?contactSnapshot:null;
+  const teamCoaches=currentContact?.status==="ok"?currentContact.rows:[];
+  const teamCoachesLoading=!currentContact||currentContact.status==="loading";
+  const teamCoachesHeld=currentContact?.status==="held";
+  const newCoachEmail=contactInput?.visit===contactVisit?contactInput.value:"";
+  const setNewCoachEmail=value=>{if(contactVisitRef.current===contactVisit)setContactInput({visit:contactVisit,value});};
+  const grantCoachError=contactMessage?.visit===contactVisit?contactMessage.text:"";
+  const contactHere=visit=>!!visit.key&&contactVisitRef.current===visit&&accountVisitRef.current===visit.account;
+  const refreshCoachContacts=async(visit=contactVisit)=>{
+    if(!contactHere(visit))return null;
+    const turn=++contactReadTurn.current;
+    const here=()=>contactHere(visit)&&contactReadTurn.current===turn;
+    const hold=()=>{if(here())setContactSnapshot({visit,status:"held",rows:[]});return null;};
+    setContactSnapshot({visit,status:"loading",rows:[]});
+    try{
+      if(await confirmCoach(visit.team,visit.actor)!==true||!here())return hold();
+      const r=await sb.rpc("get_team_coaches",{_team_id:visit.team});
+      if(await confirmCoach(visit.team,visit.actor)!==true||!here())return hold();
+      const rows=r.data;
+      if(r.error||!Array.isArray(rows)||!rows.every(x=>x&&typeof x.user_id==="string"&&x.user_id&&
+        (x.full_name==null||typeof x.full_name==="string")&&(x.team_id===undefined||x.team_id===visit.team))||
+        new Set(rows.map(x=>x.user_id)).size!==rows.length||!rows.some(x=>x.user_id===visit.actor))return hold();
+      if(!here())return null;
+      const safe=rows.map(x=>({user_id:x.user_id,full_name:x.full_name||null}));
+      setContactSnapshot({visit,status:"ok",rows:safe});
+      return safe;
+    }catch{return hold();}
+  };
+  useEffect(()=>{
+    if(!contactKey||!supabaseReady)return;
+    refreshCoachContacts(contactVisit);
+    return()=>{contactReadTurn.current++;};
+  },[contactVisit]);
+  // No queued or automatic mutations. The legacy RPC still needs server authorization
+  // and atomicity verified before release; this only fences the current UI visit.
+  const changeCoachAccess=async(teamId,kind,target)=>{
+    const visit=contactVisit;
+    if(!contactHere(visit)||visit.team!==teamId||currentContact?.status!=="ok"||contactChange.current)return;
+    if(kind==="revoke"&&(!target||target===visit.actor||!teamCoaches.some(c=>c.user_id===target)))return;
+    if(kind==="grant"&&!target){setContactMessage({visit,text:"Enter an email first."});return;}
+    const op={visit};contactChange.current=op;setGrantingCoach(true);
+    setContactMessage({visit,text:""});
+    const hold=message=>{if(contactHere(visit)){
+      contactReadTurn.current++;
+      setContactSnapshot({visit,status:"held",rows:[]});
+      setContactMessage({visit,text:message});
+    }};
+    try{
+      if(await confirmCoach(visit.team,visit.actor)!==true||!contactHere(visit)){hold("Team access could not be confirmed. No change was sent.");return;}
+      // Disable all contacts while the change is outstanding, including the old row actions.
+      contactReadTurn.current++;
+      setContactSnapshot({visit,status:"loading",rows:[]});
+      const r=kind==="grant"?await sb.rpc("grant_coach_role",{_team_id:teamId,_email:target})
+        :await sb.rpc("revoke_coach_role",{_team_id:teamId,_target_user_id:target});
+      if(!contactHere(visit))return;
+      if(r.error||r.data===false){hold("Change could not be confirmed. Check the current coach list before trying again.");return;}
+      const rows=await refreshCoachContacts(visit);
+      if(!contactHere(visit))return;
+      if(!rows){hold("Change could not be confirmed. Check the current coach list before trying again.");return;}
+      if(kind==="grant")setContactInput({visit,value:""});
+      if(kind==="revoke"&&rows.some(x=>x.user_id===target))setContactMessage({visit,text:"That coach is still listed. Check before making another change."});
+    }catch{hold("Change could not be confirmed. Check the current coach list before trying again.");}
+    finally{
+      if(contactChange.current===op){contactChange.current=null;setGrantingCoach(false);}
+      // If the user re-entered the same team while a request was in flight, don't
+      // leave a possibly pre-change snapshot active when the old request completes.
+      const now=contactVisitRef.current;
+      if(now!==visit&&now.key&&now.team===visit.team&&now.actor===visit.actor){
+        contactReadTurn.current++;setContactSnapshot({visit:now,status:"held",rows:[]});
+        setContactMessage({visit:now,text:"Check the current coach list before making another change."});
+      }
     }
-    setGrantingCoach(false);
   };
-  const revokeCoachAccess = async (teamId, userId) => {
-    try {
-      await sb.rpc("revoke_coach_role", { _team_id: teamId, _target_user_id: userId });
-      const { data } = await sb.rpc("get_team_coaches", { _team_id: teamId });
-      setTeamCoaches(data || []);
-    } catch (e41) {}
-  };
+  const grantCoachAccess=teamId=>changeCoachAccess(teamId,"grant",newCoachEmail.trim());
+  const revokeCoachAccess=(teamId,userId)=>changeCoachAccess(teamId,"revoke",userId);
 
   const [showJoinRequests, setShowJoinRequests] = useState(false);
   const [showCoachAdminMenu, setShowCoachAdminMenu] = useState(false);
@@ -9990,6 +10037,9 @@ if (status !== "pending") {
           , React.createElement('div', { className: "card team-colors-card" ,}
             , (() => {
                 const coachTeams = myTeams.filter((t) => t.role === "coach");
+                if (!coachCheckDone) {
+                  return React.createElement('div',{className:"lock-note"},"Team access is unconfirmed. Return to Coach HQ to check it.");
+                }
                 if (coachTeams.length === 0) {
                   return React.createElement('div', { className: "lock-note",}, "Create or join a team as Coach under Groups first."         );
                 }
@@ -9999,26 +10049,29 @@ if (status !== "pending") {
                     , React.createElement('div', { className: "lock-note", style: { marginBottom: 12 },}, "Grant another coach the same access you have — if you're out sick or can't make it, they'll see everything you see for this team: schedule, roster, notes, and more."                             )
                     , teamCoachesLoading ? (
                       React.createElement('div', { className: "loading-row",}, "Loading…")
+                    ) : teamCoachesHeld ? (
+                      React.createElement('div',{className:"lock-note"},"Coach list could not be confirmed.",React.createElement('button',{className:"small-btn",disabled:grantingCoach,onClick:()=>refreshCoachContacts()},"Check Coach List"))
                     ) : (
                       teamCoaches.map((c) => (
                         React.createElement('div', { key: c.user_id, className: "group-row", style: { padding: "8px 0" },}
                           , React.createElement('div', { className: "group-row-avatar small" ,}, initials(c.full_name || "?"))
                           , React.createElement('div', { className: "group-row-info",}, React.createElement('div', { className: "group-row-name", style: { fontSize: 13 },}, c.full_name, c.user_id === _optionalChain([gSession, 'optionalAccess', _83 => _83.user, 'optionalAccess', _84 => _84.id]) ? " (you)" : ""))
                           , c.user_id !== _optionalChain([gSession, 'optionalAccess', _85 => _85.user, 'optionalAccess', _86 => _86.id]) && (
-                            React.createElement('button', { className: "small-btn danger" , onClick: () => revokeCoachAccess(activeId, c.user_id),}, "Remove")
+                            React.createElement('button', { className: "small-btn danger" , disabled:grantingCoach,onClick: () => revokeCoachAccess(activeId, c.user_id),}, "Remove")
                           )
                         )
                       ))
                     )
-                    , React.createElement('div', { style: { marginTop: 14 },}
+                    , currentContact?.status==="ok" && React.createElement('div', { style: { marginTop: 14 },}
                       , React.createElement('label', { className: "field-label", style: { marginBottom: 6 },}, "Add A Coach By Email"    )
                       , React.createElement('div', { style: { display: "flex", gap: 8 },}
                         , React.createElement('input', { className: "text-input", type: "email", placeholder: "coach@email.com", value: newCoachEmail, onChange: (e) => setNewCoachEmail(e.target.value),} )
-                        , React.createElement('button', { className: "small-btn add" , onClick: () => grantCoachAccess(activeId),}, grantingCoach ? "…" : "Add")
+                        , React.createElement('button', { className: "small-btn add" , disabled:grantingCoach,onClick: () => grantCoachAccess(activeId),}, grantingCoach ? "…" : "Add")
                       )
                       , React.createElement('div', { className: "lock-note", style: { marginTop: 6 },}, "They'll need an account already — have them tap \"Create Your Profile\" on the Home screen first if they don't have one."                     )
-                      , grantCoachError && React.createElement('div', { className: "error-text",}, grantCoachError)
+
                     )
+                    , grantCoachError && React.createElement('div', { className: "error-text",}, grantCoachError)
                   )
                 );
               })()
