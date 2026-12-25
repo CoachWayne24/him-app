@@ -6530,9 +6530,22 @@ function App() {
   // re-fire because the boolean value wouldn't actually change.
   const [joinRequestsScrollTrigger, setJoinRequestsScrollTrigger] = useState(0);
   const [pendingJoinRequests, setPendingJoinRequests] = useState([]);
-  const [coachHqStats, setCoachHqStats] = useState({ loaded: false, activePlayers: 0, nextPractice: null, teamMessages: 0, pendingRequests: 0 });
-  const [coachToolStats, setCoachToolStats] = useState({ loaded: false, savedPlays: 0, gamesLogged: 0, wins: 0, losses: 0, notes: 0, brackets: 0 });
-  const [coachDashboard, setCoachDashboard] = useState({ loaded: false, todayEvents: [], todayEventsTotal: 0, upcomingEvents: [], recentActivity: [], recentMessages: [], streakHighlights: [], attentionPlayers: [], huddleSchedule: null, huddleUnread: null });
+  const emptyCoachHqStats = { loaded: false, activePlayers: 0, nextPractice: null, teamMessages: 0, pendingRequests: 0 };
+  const emptyCoachToolStats = { loaded: false, savedPlays: 0, gamesLogged: 0, wins: 0, losses: 0, notes: 0, brackets: 0 };
+  const emptyCoachDashboard = { loaded: false, todayEvents: [], todayEventsTotal: 0, upcomingEvents: [], recentActivity: [], recentMessages: [], streakHighlights: [], attentionPlayers: [], huddleSchedule: null, huddleUnread: null };
+  const [hqSnapshot, setHqSnapshot] = useState(null);
+  const [hqRetry, setHqRetry] = useState(0);
+  const [hqFailure, setHqFailure] = useState(null);
+  const hqScope = section === "coach" && gSession && activeCoachTeamId &&
+    myTeams.some(t => t.id === activeCoachTeamId && t.role === "coach")
+    ? JSON.stringify([gSession.user.id, activeCoachTeamId, hqRetry]) : null;
+  const hqVisit = useRef({ scope: null, generation: 0 });
+  if (hqVisit.current.scope !== hqScope) hqVisit.current = { scope: hqScope, generation: hqVisit.current.generation + 1 };
+  const hqVisible = hqScope && hqSnapshot && hqSnapshot.scope === hqScope && hqSnapshot.generation === hqVisit.current.generation;
+  const hqUnavailable = hqScope && hqFailure === hqVisit.current;
+  const coachHqStats = hqVisible ? hqSnapshot.stats : emptyCoachHqStats;
+  const coachToolStats = hqVisible ? hqSnapshot.tools : emptyCoachToolStats;
+  const coachDashboard = hqVisible ? hqSnapshot.dashboard : emptyCoachDashboard;
   const [joinRequestsLoading, setJoinRequestsLoading] = useState(false);
   const joinRequestsTurn = useRef(0); // only the newest read may show its result
   const [joinRequestsFor, setJoinRequestsFor] = useState(null); // the account and team the list on screen belongs to
@@ -6663,10 +6676,15 @@ if (status !== "pending") {
 
   const canCoach = isAdmin || isTeamCoach || userRole === "coach"; // site owner, a real team's coach, OR a coach who hasn't created/joined a team yet
   useEffect(() => {
-    if (section !== "coach" || !canCoach || !activeCoachTeamId || !supabaseReady) return;
+    if (!hqScope || !supabaseReady) return;
+    const visit = hqVisit.current;
+    const userId = gSession.user.id;
+    const current = () => !cancelled && hqVisit.current === visit;
     let cancelled = false;
     (async () => {
+      let committed = false;
       try {
+        if (await confirmCoach(activeCoachTeamId, userId) !== true || !current()) return;
         const todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
         const todayEnd = new Date(); todayEnd.setHours(23, 59, 59, 999);
         const [rosterRes, eventRes, reqRes, chanRes, playsRes, gamesRes, notesRes, bracketsRes, todayRes, upcomingRes, recentNotesRes, recentPlaysRes, streakRes] = await Promise.all([
@@ -6684,14 +6702,17 @@ if (status !== "pending") {
           sb.from("team_plays").select("name, created_at").eq("team_id", activeCoachTeamId).order("created_at", { ascending: false }).limit(3),
           sb.from("team_members").select("player_name, training_streak, total_minutes, stats_synced_at, profiles(full_name)").eq("team_id", activeCoachTeamId).eq("role", "parent").order("training_streak", { ascending: false }),
         ]);
+        if (!current() || [rosterRes, eventRes, reqRes, chanRes, playsRes, gamesRes, notesRes, bracketsRes, todayRes, upcomingRes, recentNotesRes, recentPlaysRes, streakRes].some(r => !r || r.error)) return;
         let teamMessages = 0;
         let recentMessages = [];
         const chanIds = (chanRes.data || []).map((c) => c.id);
         if (chanIds.length) {
           const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-          const { count } = await sb.from("messages").select("id", { count: "exact", head: true }).in("channel_id", chanIds).gte("created_at", weekAgo);
-          teamMessages = count || 0;
-          const { data: msgRows } = await sb.from("messages").select("body, created_at, channel_id, sender_id, profiles(full_name)").in("channel_id", chanIds).order("created_at", { ascending: false }).limit(4);
+          const { count, error: messageCountError } = await sb.from("messages").select("id", { count: "exact", head: true }).in("channel_id", chanIds).gte("created_at", weekAgo);
+          if (!current() || messageCountError || !Number.isInteger(count)) return;
+          teamMessages = count;
+          const { data: msgRows, error: recentMessageError } = await sb.from("messages").select("body, created_at, channel_id, sender_id, profiles(full_name)").in("channel_id", chanIds).order("created_at", { ascending: false }).limit(4);
+          if (!current() || recentMessageError || !Array.isArray(msgRows)) return;
           const chanNameById = Object.fromEntries((chanRes.data || []).map((c) => [c.id, c.name]));
           recentMessages = (msgRows || []).map((m) => ({ body: m.body, createdAt: m.created_at, sender: (m.profiles && m.profiles.full_name) || "Someone", channel: chanNameById[m.channel_id] || "Chat" }));
         }
@@ -6725,13 +6746,15 @@ if (status !== "pending") {
         // to the last 60 days, per the never-read definition below.
         let huddleUnread = null;
         if (chanIds.length) {
-          const { data: readRows } = await sb.from("channel_reads").select("channel_id, last_read_at").eq("user_id", gSession.user.id).in("channel_id", chanIds);
+          const { data: readRows, error: readStateError } = await sb.from("channel_reads").select("channel_id, last_read_at").eq("user_id", gSession.user.id).in("channel_id", chanIds);
+          if (!current() || readStateError || !Array.isArray(readRows)) return;
           const readMap = Object.fromEntries((readRows || []).map((r) => [r.channel_id, r.last_read_at]));
           const sixtyDaysAgo = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
           const trackedTimestamps = Object.values(readMap).filter(Boolean);
           const earliestTracked = trackedTimestamps.length ? trackedTimestamps.reduce((min, t) => (t < min ? t : min)) : null;
           const queryFloor = earliestTracked && earliestTracked < sixtyDaysAgo ? earliestTracked : sixtyDaysAgo;
-          const { data: unreadCandidates } = await sb.from("messages").select("channel_id, sender_id, created_at").in("channel_id", chanIds).neq("sender_id", gSession.user.id).gte("created_at", queryFloor);
+          const { data: unreadCandidates, error: unreadError } = await sb.from("messages").select("channel_id, sender_id, created_at").in("channel_id", chanIds).neq("sender_id", gSession.user.id).gte("created_at", queryFloor);
+          if (!current() || unreadError || !Array.isArray(unreadCandidates)) return;
           const unreadMsgs = (unreadCandidates || []).filter((m) => {
             const lastRead = readMap[m.channel_id];
             return lastRead ? m.created_at > lastRead : m.created_at > sixtyDaysAgo;
@@ -6759,23 +6782,24 @@ if (status !== "pending") {
           }
         }
 
-        if (!cancelled) {
-          setCoachHqStats({
+        if (!current() || await confirmCoach(activeCoachTeamId, userId) !== true || !current()) return;
+        {
+          const stats = {
             loaded: true,
             activePlayers: rosterRes.count || 0,
             nextPractice: (eventRes.data && eventRes.data[0]) || null,
             teamMessages,
             pendingRequests: reqRes.count || 0,
-          });
-          setCoachToolStats({
+          };
+          const tools = {
             loaded: true,
             savedPlays: playsRes.count || 0,
             gamesLogged: gameRows.length,
             wins, losses,
             notes: notesRes.count || 0,
             brackets: bracketsRes.count || 0,
-          });
-          setCoachDashboard({
+          };
+          const dashboard = {
             loaded: true,
             todayEvents: todayRes.data || [],
             todayEventsTotal: todayRes.count || 0,
@@ -6786,12 +6810,14 @@ if (status !== "pending") {
             attentionPlayers,
             huddleSchedule,
             huddleUnread,
-          });
+          };
+          setHqSnapshot({scope: visit.scope, generation: visit.generation, stats, tools, dashboard});
+          committed = true;
         }
-      } catch (e44) { if (!cancelled) { setCoachHqStats((s) => ({ ...s, loaded: true })); setCoachToolStats((s) => ({ ...s, loaded: true })); setCoachDashboard((s) => ({ ...s, loaded: true })); } }
+      } catch (e44) { /* unverified HQ snapshot stays hidden */ } finally { if (!committed && current()) setHqFailure(visit); }
     })();
     return () => { cancelled = true; };
-  }, [section, canCoach, activeCoachTeamId]);
+  }, [hqScope, hqVisit.current.generation]);
 
   const goSection = (s, defaultTab) => { setSection(s); setTab(defaultTab || ""); };
 
@@ -9726,7 +9752,7 @@ if (status !== "pending") {
               React.createElement(React.Fragment, null
                 , React.createElement('div', { className: "card mission-card", style: { maxWidth: 460, margin: "18px auto 0", cursor: "pointer" }, onClick: () => setTab("builder"),}
                   , React.createElement('div', { className: "mission-title",}, "Today" )
-                  , !coachDashboard.loaded ? React.createElement('div', { className: "lock-note",}, "Loading…") : coachDashboard.todayEvents.length === 0 ? (
+                  , !coachDashboard.loaded ? React.createElement('div', { className: "lock-note",}, hqUnavailable ? React.createElement('button', { className: "chip", onClick: e => { e.stopPropagation(); setHqRetry(v => v+1); }}, "Could not confirm team details. Check again") : "Loading…") : coachDashboard.todayEvents.length === 0 ? (
                     React.createElement(React.Fragment, null
                       , React.createElement('div', { className: "mission-body",}, "Nothing scheduled today."  )
                       , React.createElement('div', { className: "mission-body", style: { marginTop: 6, fontWeight: 600, color: "var(--accent)" },}, "+ Add Event" )
@@ -9796,7 +9822,7 @@ if (status !== "pending") {
                         , React.createElement('span', { className: "huddle-title",}, "The Huddle" )
                         , React.createElement('span', { className: "huddle-sub",}, "What needs your attention" )
                       )
-                      , !coachDashboard.loaded ? React.createElement('div', { className: "lock-note",}, "Loading…") : huddleItems.length === 0 ? (
+                      , !coachDashboard.loaded ? React.createElement('div', { className: "lock-note",}, hqUnavailable ? "Team details unconfirmed." : "Loading…") : huddleItems.length === 0 ? (
                         React.createElement('div', { className: "huddle-clear",}
                           , React.createElement('i', { className: "fa-solid fa-circle-check",} )
                           , " You're all caught up."
