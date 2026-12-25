@@ -7165,6 +7165,50 @@ function App() {
   const [uploading, setUploading] = useState(false);
   const [submitSent, setSubmitSent] = useState(false);
   const [gSession, setGSession] = useState(null); // Supabase auth session — moved earlier in Phase 4 so effects below can depend on it
+  // Every account transition is a new visit, including A → B → A. A late response
+  // or retained component state from another account never becomes current.
+  const rootAccountActor=gSession?.user?.id||null;
+  const rootAccountVisitRef=useRef({actor:null,generation:0});
+  const [,bumpRootAccountVisit]=useState(0);
+  const publishRootSession=session=>{
+    const actor=session?.user?.id||null;
+    if(rootAccountVisitRef.current.actor!==actor){
+      rootAccountVisitRef.current={actor,generation:rootAccountVisitRef.current.generation+1};
+      bumpRootAccountVisit(n=>n+1);
+    }
+    setGSession(session);
+  };
+  const rootAccountVisit=rootAccountVisitRef.current;
+  const rootAccountIsCurrent=()=>rootAccountVisitRef.current===rootAccountVisit&&rootAccountVisit.actor===rootAccountActor;
+  const rootAccountVerified=async()=>{
+    if(!rootAccountActor||!rootAccountIsCurrent())return false;
+    try{const who=await sb.auth.getUser();return rootAccountIsCurrent()&&!who.error&&who.data?.user?.id===rootAccountActor;}
+    catch(e){return false;}
+  };
+  const rootReadTeams=async()=>{
+    if(!rootAccountActor||!rootAccountIsCurrent())return null;
+    try{
+      const result=await sb.from("team_members").select("user_id, team_id, role, team:teams(id, name, theme_key)",{count:"exact"}).eq("user_id",rootAccountActor);
+      if(!rootAccountIsCurrent()||!await rootAccountVerified())return null;
+      const data=result?.data;
+      if(result?.error||!Array.isArray(data)||result.count!==data.length||
+        new Set(data.map(r=>r?.team_id)).size!==data.length||!data.every(r=>r&&r.user_id===rootAccountActor&&typeof r.team_id==="string"&&r.team_id&&typeof r.role==="string"&&r.team&&r.team.id===r.team_id&&typeof r.team.name==="string"))return null;
+      return data.map(r=>({id:r.team.id,name:r.team.name,role:r.role,themeKey:r.team.theme_key||"gold"}));
+    }catch(e){return null;}
+  };
+  function useRootAccountState(initial){
+    const empty=useRef(initial).current;
+    const [snapshot,setSnapshot]=useState(()=>({visit:rootAccountVisit,value:empty}));
+    const setScoped=next=>{
+      if(!rootAccountIsCurrent())return;
+      setSnapshot(prev=>{
+        if(!rootAccountIsCurrent())return prev;
+        const old=prev.visit===rootAccountVisit?prev.value:empty;
+        return {visit:rootAccountVisit,value:typeof next==="function"?next(old):next};
+      });
+    };
+    return [snapshot.visit===rootAccountVisit?snapshot.value:empty,setScoped];
+  }
   const [parentCodeInput, setParentCodeInput] = useState("");
   const [parentShareData, setParentShareData] = useState(null);
   const [parentLookupError, setParentLookupError] = useState("");
@@ -7285,7 +7329,7 @@ function App() {
   const [goalDraft, setGoalDraft] = useState("");
   const [goalTimeframeDays, setGoalTimeframeDays] = useState(28);
 
-  const [userRole, setUserRole] = useState(null); // fetched from profiles.role for the signed-in Supabase user
+  const [userRole, setUserRole] = useRootAccountState(null); // fetched from profiles.role for the signed-in Supabase user
   const earnedBadges = computeBadges(completionLog, mySubmissionIds, goalHistory);
   const radarData = (() => {
     const counts = {};
@@ -7500,17 +7544,20 @@ function App() {
 
   /* ---------------- role-based navigation: Player / Groups / Coach ---------------- */
   const [section, setSection] = useState("home"); // "home" | "player" | "groups" | "coach"
-  const [coachingType, setCoachingType] = useState(null);
-  const [coachFullName, setCoachFullName] = useState(null);
-  const [onboardingCompleted, setOnboardingCompleted] = useState(null); // null = not yet known
-  const [profileRoleLoaded, setProfileRoleLoaded] = useState(false);
+  const [coachingType, setCoachingType] = useRootAccountState(null);
+  const [coachFullName, setCoachFullName] = useRootAccountState(null);
+  const [onboardingCompleted, setOnboardingCompleted] = useRootAccountState(null); // null = not yet known
+  const [profileRoleLoaded, setProfileRoleLoaded] = useRootAccountState(false);
   useEffect(() => {
     if (!supabaseReady || !gSession) { setUserRole(null); setCoachingType(null); setCoachFullName(null); setOnboardingCompleted(null); setProfileRoleLoaded(false); return; }
     let cancelled = false;
     (async () => {
       try {
-        const { data } = await sb.from("profiles").select("role, coaching_type, onboarding_completed, full_name").eq("id", gSession.user.id).single();
-        if (!cancelled) {
+        const { data:raw,error } = await sb.from("profiles").select("id, role, coaching_type, onboarding_completed, full_name").eq("id", gSession.user.id).single();
+        const who=await sb.auth.getUser();
+        const authorized=!who.error&&who.data?.user?.id===rootAccountActor;
+        const data=authorized&&!error&&raw?.id===rootAccountActor?raw:null;
+        if (!cancelled&&rootAccountIsCurrent()) {
           setUserRole((data && data.role) || null);
           setCoachingType((data && data.coaching_type) || null);
           setCoachFullName((data && data.full_name) || null);
@@ -7520,39 +7567,46 @@ function App() {
       } catch (e39) { if (!cancelled) { setUserRole(null); setOnboardingCompleted(true); setProfileRoleLoaded(true); } }
     })();
     return () => { cancelled = true; };
-  }, [gSession]);
+  }, [gSession,rootAccountVisit]);
   const isAdmin = userRole === "admin";
-  const [isTeamCoach, setIsTeamCoach] = useState(false);
-  const [coachCheckDone, setCoachCheckDone] = useState(!supabaseReady);
-  const [showAddTeam, setShowAddTeam] = useState(false);
-  const [newTeamName, setNewTeamName] = useState("");
-  const [newTeamSport, setNewTeamSport] = useState("Basketball");
-  const [creatingTeam, setCreatingTeam] = useState(false);
+  const [isTeamCoach, setIsTeamCoach] = useRootAccountState(false);
+  const [coachCheckDone, setCoachCheckDone] = useRootAccountState(!supabaseReady);
+  const [showAddTeam, setShowAddTeam] = useRootAccountState(false);
+  const [newTeamName, setNewTeamName] = useRootAccountState("");
+  const [newTeamSport, setNewTeamSport] = useRootAccountState("Basketball");
+  const [creatingTeam, setCreatingTeam] = useRootAccountState(false);
+  const rootQuickCreateVisit=useRef(null);
   const createTeamQuick = async () => {
-    if (!newTeamName.trim() || !gSession) return;
+    if (!newTeamName.trim() || !gSession || !rootAccountIsCurrent() || rootQuickCreateVisit.current===rootAccountVisit) return;
+    rootQuickCreateVisit.current=rootAccountVisit;
     setCreatingTeam(true);
     try {
+      if(!await rootAccountVerified())return;
       const code = genInviteCode();
       const { data: team, error } = await sb.from("teams").insert({
         name: newTeamName.trim(), sport: newTeamSport, invite_code: code, created_by: gSession.user.id,
       }).select().single();
-      if (error) throw error;
-      await sb.from("team_members").insert({ team_id: team.id, user_id: gSession.user.id, role: "coach" });
-      setNewTeamName(""); setShowAddTeam(false);
-      const { data } = await sb.from("team_members").select("role, team:teams(id, name, theme_key)").eq("user_id", gSession.user.id);
-      const rows = (data || []).filter((r) => r.team).map((r) => ({ id: r.team.id, name: r.team.name, role: r.role, themeKey: r.team.theme_key || "gold" }));
+      if(!rootAccountIsCurrent()||!await rootAccountVerified())return;
+      if(error)throw error;
+      if(!team?.id||team.created_by!==rootAccountActor)throw Error("Team creation could not be confirmed. Check existing teams before trying again.");
+      const joined=await sb.from("team_members").insert({team_id:team.id,user_id:rootAccountActor,role:"coach"});
+      if(!rootAccountIsCurrent()||!await rootAccountVerified())return;
+      if(joined?.error)throw Error("Team membership could not be confirmed. Check existing teams before trying again.");
+      const rows=await rootReadTeams();
+      if(!rootAccountIsCurrent())return;
+      if(!rows||!rows.some(r=>r.id===team.id&&r.role==="coach"))throw Error("Team setup could not be confirmed. Check existing teams before trying again.");
+      setNewTeamName("");setShowAddTeam(false);
       setMyTeams(rows);
-      setIsTeamCoach(rows.some((r) => r.role === "coach"));
+      setIsTeamCoach(rows.some(r=>r.role==="coach"));
       setActiveCoachTeamId(team.id);
-    } catch (ex) {
-      alert(ex.message || "Could not create team.");
-    }
-    setCreatingTeam(false);
+    }catch(ex){
+      if(rootAccountIsCurrent())alert(ex.message||"Could not create team.");
+    }finally{if(rootQuickCreateVisit.current===rootAccountVisit)rootQuickCreateVisit.current=null;setCreatingTeam(false);}
   };
 
-  const [myTeams, setMyTeams] = useState([]); // [{ id, name, role, themeKey }]
-  const [activeCoachTeamId, setActiveCoachTeamId] = useState(null);
-  const [coachScheduleRoute,setCoachScheduleRoute]=useState(null);
+  const [myTeams, setMyTeams] = useRootAccountState([]); // [{ id, name, role, themeKey }]
+  const [activeCoachTeamId, setActiveCoachTeamId] = useRootAccountState(null);
+  const [coachScheduleRoute, setCoachScheduleRoute] = useRootAccountState(null);
 
   // Per-team Coach HQ theme. Derived synchronously from myTeams (already
   // fetched once per session) — no separate loading state, no flash when
@@ -7561,9 +7615,10 @@ function App() {
   const activeCoachTeam = myTeams.find((t) => t.id === activeCoachTeamId);
   const coachTeamTheme = TEAM_THEMES[(activeCoachTeam && activeCoachTeam.themeKey) || "gold"] || TEAM_THEMES.gold;
   const setTeamTheme = async (key) => {
-    if (!activeCoachTeamId || !TEAM_THEMES[key]) return;
-    setMyTeams((prev) => prev.map((t) => (t.id === activeCoachTeamId ? { ...t, themeKey: key } : t)));
-    try { await sb.from("teams").update({ theme_key: key }).eq("id", activeCoachTeamId); } catch (e46) {}
+    const target=activeCoachTeamId;
+    if(!target||!TEAM_THEMES[key]||!rootAccountIsCurrent()||await confirmCoach(target,rootAccountActor)!==true||!rootAccountIsCurrent())return;
+    setMyTeams(prev=>prev.map(t=>t.id===target?{...t,themeKey:key}:t));
+    try{await sb.from("teams").update({theme_key:key}).eq("id",target);}catch(e46){}
   };
 
   const theme = (section === "coach" && coachTeamTheme) ? coachTeamTheme
@@ -7750,26 +7805,29 @@ if (status !== "pending") {
 
   useEffect(() => {
     if (!supabaseReady) return;
-    sb.auth.getSession().then(({ data }) => setGSession(data.session));
-    const { data: sub } = sb.auth.onAuthStateChange((_event, s) => setGSession(s));
-    return () => sub.subscription.unsubscribe();
+    let disposed=false, authGeneration=0;
+    const initialGeneration=authGeneration;
+    sb.auth.getSession().then(({data})=>{if(!disposed&&authGeneration===initialGeneration)publishRootSession(data.session);});
+    const {data:sub}=sb.auth.onAuthStateChange((_event,session)=>{if(!disposed){authGeneration++;publishRootSession(session);}});
+    return ()=>{disposed=true;sub.subscription.unsubscribe();};
   }, []);
 
   useEffect(() => {
     if (!supabaseReady || !gSession) { setIsTeamCoach(false); setMyTeams([]); setCoachCheckDone(true); return; }
+    let disposed=false;
+    const current=()=>!disposed&&rootAccountIsCurrent();
     setCoachCheckDone(false);
-    (async () => {
-      const { data } = await sb.from("team_members").select("role, team:teams(id, name, theme_key)").eq("user_id", gSession.user.id);
-      const rows = (data || []).filter((r) => r.team).map((r) => ({ id: r.team.id, name: r.team.name, role: r.role, themeKey: r.team.theme_key || "gold" }));
+    (async()=>{
+      const result=await rootReadTeams();
+      if(!current())return;
+      const rows=result||[];
       setMyTeams(rows);
-      setIsTeamCoach(rows.some((r) => r.role === "coach"));
-      if (!activeCoachTeamId) {
-        const firstCoachTeam = rows.find((r) => r.role === "coach");
-        if (firstCoachTeam) setActiveCoachTeamId(firstCoachTeam.id);
-      }
+      setIsTeamCoach(rows.some(r=>r.role==="coach"));
+      setActiveCoachTeamId(prev=>rows.some(r=>r.id===prev&&r.role==="coach")?prev:(rows.find(r=>r.role==="coach")?.id||null));
       setCoachCheckDone(true);
     })();
-  }, [gSession]);
+    return ()=>{disposed=true;};
+  }, [gSession,rootAccountVisit]);
 
   const canCoach = isAdmin || isTeamCoach || userRole === "coach"; // site owner, a real team's coach, OR a coach who hasn't created/joined a team yet
   useEffect(() => {
