@@ -5346,6 +5346,7 @@ function ScopedGameStats({teamId,teamName,userId}) {
       authority==="held"&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:recheck},"Check coach access again")),
     hasVerified&&React.createElement('div',{hidden:authority!=="ok",style:authority!=="ok"?{display:"none"}:undefined},React.createElement(GameStatsTool,{teamId,teamName,userId})));
 }
+const reviewPendingGameEdits=new Map();
 function GameStatsTool({ teamId, teamName, userId }) {
   const [roster, setRoster] = useState([]);
   const [listStatus,setListStatus]=useState({categories:"checking",roster:"checking",games:"checking"});
@@ -5690,45 +5691,153 @@ function GameStatsTool({ teamId, teamName, userId }) {
   const selectedPlayer = scopedPlayers.find((p) => p.id === selectedPlayerId) || null;
   const rosterIdsInGame = new Set(usPlayers.map((p) => p.roster_id).filter(Boolean));
 
-  useEffect(() => { setGameNoteDraft(_optionalChain([activeGame, 'optionalAccess', _66 => _66.notes]) || ""); }, [activeGameId]); // eslint-disable-line
-  useEffect(() => { setTeamScoreDraft(_nullishCoalesce(_optionalChain([activeGame, 'optionalAccess', _67 => _67.team_score]), () => ( ""))); setOppScoreDraft(_nullishCoalesce(_optionalChain([activeGame, 'optionalAccess', _68 => _68.opponent_score]), () => ( ""))); }, [activeGameId]); // eslint-disable-line
 
-  const saveGameNotes = async () => {
-    if(editGate.current||writeRef.current.busy)return;
-    editGate.current=true;
-    try{
-      if(!await currentCoachForEdit())return;
-    if (!activeGameId) return;
-    setSavingGameNote(true);
-    try {
-      const { error } = await sb.from("games").update({ notes: gameNoteDraft }).eq("id", activeGameId);
-      if (error) throw error;
-      await loadGames();
-    } catch (ex) {
-      alert(ex.message || "Could not save notes.");
-    } finally { setSavingGameNote(false); }
-    }finally{editGate.current=false;}
+  // Scope pending/confirmed editor data to one authenticated actor, team, game and visit.
+  // The registry carries only an unsettled operation marker, not draft note/score contents.
+  const gameEditVerified=useRef(null);
+  const gameEditRead=useRef(0);
+  const gameEditDraft=useRef({visit:null,text:{notes:"",team_score:"",opponent_score:""},version:{notes:0,team_score:0,opponent_score:0}});
+  const [gameEditState,setGameEditState]=useState({visit:null,status:"checking",message:""});
+  const gameEditHere=gameEditState.visit===visit?gameEditState.status:"checking";
+  const gameEditReady=gameEditHere==="ready"&&gameEditVerified.current?.visit===visit;
+  const gameEditFields=["notes","team_score","opponent_score"];
+  const gameEditFieldText=(field,value)=>field==="notes"?(value??""):value===null?"":String(value);
+  const gameEditScore=text=>{
+    if(text==="")return null;
+    const n=Number(text);
+    return Number.isSafeInteger(n)&&n>=0?n:undefined;
   };
-
-  const saveFinalScore = async () => {
-    if(editGate.current||writeRef.current.busy)return;
-    editGate.current=true;
-    try{
-      if(!await currentCoachForEdit())return;
-    if (!activeGameId) return;
-    setSavingScore(true);
-    try {
-      const { error } = await sb.from("games").update({
-        team_score: teamScoreDraft === "" ? null : Number(teamScoreDraft),
-        opponent_score: oppScoreDraft === "" ? null : Number(oppScoreDraft),
-      }).eq("id", activeGameId);
-      if (error) throw error;
-      await loadGames();
-    } catch (ex) {
-      alert(ex.message || "Could not save the score.");
-    } finally { setSavingScore(false); }
-    }finally{editGate.current=false;}
+  const gameEditValid=(row,id)=>!!row&&row.id===id&&row.team_id===teamId&&
+    (row.notes===null||typeof row.notes==="string")&&["team_score","opponent_score"].every(f=>row[f]===null||Number.isSafeInteger(row[f])&&row[f]>=0);
+  const gameEditCurrent=v=>alive.current&&visitRef.current===v;
+  const gameEditReadRow=async(id,v)=>{
+    if(!gameEditCurrent(v)||await confirmCoach(teamId,userId)!==true||!gameEditCurrent(v))throw Error("Access unavailable");
+    const r=await sb.from("games").select("id,team_id,notes,team_score,opponent_score",{count:"exact"}).eq("team_id",teamId).eq("id",id);
+    if(!gameEditCurrent(v)||await confirmCoach(teamId,userId)!==true||!gameEditCurrent(v))throw Error("Access unavailable");
+    if(r?.error||r.count!==1||!Array.isArray(r.data)||r.data.length!==1||!gameEditValid(r.data[0],id))throw Error("Game unavailable");
+    return r.data[0];
   };
+  const gameEditSetField=(f,value,manual=false)=>{
+    const d=gameEditDraft.current;
+    if(d.visit!==visit||!gameEditCurrent(visit))return;
+    const t=String(value??"");
+    if(manual)d.version[f]++;
+    d.text[f]=t;
+    if(f==="notes")setGameNoteDraft(t);
+    else if(f==="team_score")setTeamScoreDraft(t);
+    else setOppScoreDraft(t);
+  };
+  const gameEditMergeConfirmed=(row,v,preserve=new Set(),message="")=>{
+    if(!gameEditCurrent(v)||gameEditDraft.current.visit!==v)return;
+    // On an explicit fresh read, establish the verified baseline. A deliberate newer draft stays visible.
+    gameEditVerified.current={visit:v,row:{...row}};
+    for(const f of gameEditFields)if(!preserve.has(f))gameEditSetField(f,gameEditFieldText(f,row[f]));
+    setGames(before=>before.map(g=>g.id===row.id&&g.team_id===teamId?{...g,notes:row.notes,team_score:row.team_score,opponent_score:row.opponent_score}:g));
+    setGameEditState({visit:v,status:"ready",message});
+  };
+  const checkSavedGame=async(explicit=false)=>{
+    const v=visit,id=activeGameId;
+    if(!id||!gameEditCurrent(v)||!listReady)return;
+    const pending=reviewPendingGameEdits.get(scopeKey);
+    if(pending?.busy){setGameEditState({visit:v,status:"held",message:"Previous save is still settling. Check again; no retry was sent."});return;}
+    const seq=++gameEditRead.current;
+    const d=gameEditDraft.current;
+    if(d.visit!==v)return;
+    const beforeVersions={...d.version};
+    const prior=gameEditVerified.current?.visit===v?gameEditVerified.current:null;
+    // Only preserve a newer input following the uncertain send; a deliberate refresh replaces
+    // the submitted value with the actual saved value unless newer text was typed.
+    const keep=new Set();
+    if(explicit&&pending?.visit===v&&pending.versions){
+      for(const f of gameEditFields)if(beforeVersions[f]>pending.versions[f])keep.add(f);
+    }else if(explicit&&prior){
+      for(const f of gameEditFields)if(d.text[f]!==gameEditFieldText(f,prior.row[f]))keep.add(f);
+    }
+    gameEditVerified.current=null;
+    setGameEditState({visit:v,status:"checking",message:""});
+    try{
+      const row=await gameEditReadRow(id,v);
+      if(!gameEditCurrent(v)||seq!==gameEditRead.current)return;
+      for(const f of gameEditFields)if(d.version[f]!==beforeVersions[f])keep.add(f);
+      reviewPendingGameEdits.delete(scopeKey);
+      gameEditMergeConfirmed(row,v,keep,explicit?(keep.size?"Saved game refreshed. Your newer draft is retained; review it before saving.":"Saved game refreshed."):"");
+    }catch(e){
+      if(gameEditCurrent(v)&&seq===gameEditRead.current)setGameEditState({visit:v,status:"held",message:"Could not confirm the saved game. No retry was sent."});
+    }
+  };
+  React.useLayoutEffect(()=>{
+    ++gameEditRead.current;
+    gameEditVerified.current=null;
+    gameEditDraft.current={visit,text:{notes:"",team_score:"",opponent_score:""},version:{notes:0,team_score:0,opponent_score:0}};
+    setGameNoteDraft("");setTeamScoreDraft("");setOppScoreDraft("");
+    setSavingGameNote(false);setSavingScore(false);
+    setGameEditState({visit,status:"checking",message:""});
+  },[visit]);
+  useEffect(()=>{
+    if(!activeGameId||!listReady)return;
+    if(reviewPendingGameEdits.has(scopeKey)){
+      setGameEditState({visit,status:"held",message:"A previous save is not confirmed. Check saved game before sending another."});return;
+    }
+    // This effect is only for the new visit; listReady transitions can occur after other edits.
+    if(gameEditVerified.current?.visit===visit)return;
+    checkSavedGame(false);
+  },[visit,listReady]);
+  const saveGameEdit=async(fields)=>{
+    const v=visit,id=activeGameId;
+    if(!id||!gameEditReady||editGate.current||writeRef.current.busy||reviewPendingGameEdits.has(scopeKey)||!gameEditCurrent(v))return;
+    const snapshot=gameEditVerified.current?.row,d=gameEditDraft.current;
+    if(!snapshot||d.visit!==v)return;
+    const versions={...d.version},typed={...d.text},values={};
+    for(const f of fields){
+      const value=f==="notes"?typed[f]:gameEditScore(typed[f]);
+      if(value===undefined){setGameEditState({visit:v,status:"ready",message:"Enter a whole nonnegative score, or leave blank."});return;}
+      if(value!==snapshot[f])values[f]=value;
+    }
+    if(!Object.keys(values).length){setGameEditState({visit:v,status:"ready",message:"No unsaved changes in this field."});return;}
+    const op={busy:true,visit:v,versions};
+    editGate.current=true;
+    reviewPendingGameEdits.set(scopeKey,op);
+    setGameEditState({visit:v,status:"saving",message:""});
+    if(fields.includes("notes"))setSavingGameNote(true);else setSavingScore(true);
+    let sent=false;
+    try{
+      if(await currentCoachForEdit()!==true||!gameEditCurrent(v))throw Error("Access unavailable");
+      // Filter each intended field by its verified value. No blind overwrite, and no patch to unrelated fields.
+      let query=sb.from("games").update(values).eq("id",id).eq("team_id",teamId);
+      for(const f of Object.keys(values))query=snapshot[f]===null?query.is(f,null):query.eq(f,snapshot[f]);
+      if(!gameEditCurrent(v))throw Error("Visit changed");
+      sent=true;
+      const receipt=await query.select("id,team_id,notes,team_score,opponent_score");
+      if(!gameEditCurrent(v))throw Error("Visit changed");
+      if(receipt?.error||!Array.isArray(receipt.data)||receipt.data.length!==1||!gameEditValid(receipt.data[0],id)||Object.entries(values).some(([f,value])=>receipt.data[0][f]!==value))throw Error("Save not confirmed");
+      const row=await gameEditReadRow(id,v);
+      if(!gameEditCurrent(v)||Object.entries(values).some(([f,value])=>row[f]!==value))throw Error("Save not confirmed");
+      const keep=new Set();
+      const next={...row};
+      for(const f of gameEditFields){
+        const newer=d.version[f]!==versions[f];
+        const otherDirty=!Object.prototype.hasOwnProperty.call(values,f)&&typed[f]!==gameEditFieldText(f,snapshot[f]);
+        if(newer||otherDirty)keep.add(f);
+        // An unrelated dirty field still compares to the baseline on which that draft was entered.
+        // An edited field that we just saved can legitimately build on our confirmed receipt.
+        if((newer||otherDirty)&&!Object.prototype.hasOwnProperty.call(values,f))next[f]=snapshot[f];
+      }
+      gameEditMergeConfirmed(row,v,keep,keep.size?"Saved. Your other or newer draft remains.":"Saved and confirmed.");
+      gameEditVerified.current={visit:v,row:next};
+      reviewPendingGameEdits.delete(scopeKey);
+    }catch(e){
+      if(gameEditCurrent(v)){
+        setGameEditState({visit:v,status:"held",message:sent?"Score or notes save not confirmed. Check saved game before sending another.":"Could not verify access. Nothing was sent; check saved game."});
+      }
+      // A failed authority check before any request has no uncertain mutation to reconcile.
+      // Still keep a same-visit hold for the explicit read rather than re-enable blindly.
+    }finally{
+      op.busy=false;editGate.current=false;
+      if(gameEditCurrent(v)){setSavingGameNote(false);setSavingScore(false);}
+    }
+  };
+  const saveGameNotes=()=>saveGameEdit(["notes"]);
+  const saveFinalScore=()=>saveGameEdit(["team_score","opponent_score"]);
 
   if(!listReady)return React.createElement('div',{className:"card lock-card",role:"status"},
     React.createElement('div',{className:"lock-title"},Object.values(listStatus).includes("held")?"Game Stats data unavailable":"Checking Game Stats…"),
@@ -5758,24 +5867,27 @@ function GameStatsTool({ teamId, teamName, userId }) {
         React.createElement(React.Fragment, null
           , React.createElement('div', { className: "card",}
             , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Final Score" )
+            , gameEditHere==="checking"&&React.createElement('div',{className:"lock-note",role:"status"},"Checking saved score and notes…")
+            , gameEditState.visit===visit&&gameEditState.message&&React.createElement('div',{className:"lock-note",role:"status"},gameEditState.message)
+            , gameEditHere==="held"&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:()=>checkSavedGame(true)},"Check saved game")
             , React.createElement('div', { style: { display: "flex", gap: 10, alignItems: "center" },}
               , React.createElement('div', { className: "field", style: { flex: 1 },}
                 , React.createElement('label', { className: "field-label",}, teamName)
-                , React.createElement('input', { className: "text-input", type: "number", min: "0", value: teamScoreDraft, onChange: (e) => setTeamScoreDraft(e.target.value), placeholder: "-",} )
+                , React.createElement('input', { className: "text-input", type: "number", min: "0", value: teamScoreDraft, disabled: gameEditHere!=="ready"&&gameEditHere!=="saving", onChange: (e) => gameEditSetField("team_score",e.target.value,true), placeholder: "-",} )
               )
               , React.createElement('div', { style: { paddingTop: 18, fontFamily: "monospace", color: "#8F8368" },}, "–")
               , React.createElement('div', { className: "field", style: { flex: 1 },}
                 , React.createElement('label', { className: "field-label",}, activeGame.opponent_name || "Opponent")
-                , React.createElement('input', { className: "text-input", type: "number", min: "0", value: oppScoreDraft, onChange: (e) => setOppScoreDraft(e.target.value), placeholder: "-",} )
+                , React.createElement('input', { className: "text-input", type: "number", min: "0", value: oppScoreDraft, disabled: gameEditHere!=="ready"&&gameEditHere!=="saving", onChange: (e) => gameEditSetField("opponent_score",e.target.value,true), placeholder: "-",} )
               )
             )
-            , React.createElement('button', { className: "small-btn add" , style: { marginTop: 8 }, disabled: savingScore, onClick: saveFinalScore,}, savingScore ? "Saving…" : "Save Score")
+            , React.createElement('button', { className: "small-btn add" , style: { marginTop: 8 }, disabled: !gameEditReady||savingScore||pendingCount>0||busy, onClick: saveFinalScore,}, savingScore ? "Saving…" : "Save Score")
           )
 
           , React.createElement('div', { className: "card",}
             , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Game Notes" )
-            , React.createElement('textarea', { className: "text-input", style: { minHeight: 70 }, placeholder: "Reflections on this game — what to bring up with the team, standout plays, things to work on…"                 , value: gameNoteDraft, onChange: (e) => setGameNoteDraft(e.target.value),} )
-            , React.createElement('button', { className: "small-btn add" , style: { marginTop: 8 }, disabled: savingGameNote, onClick: saveGameNotes,}, savingGameNote ? "Saving…" : "Save Notes")
+            , React.createElement('textarea', { className: "text-input", style: { minHeight: 70 }, placeholder: "Reflections on this game — what to bring up with the team, standout plays, things to work on…"                 , value: gameNoteDraft, disabled: gameEditHere!=="ready"&&gameEditHere!=="saving", onChange: (e) => gameEditSetField("notes",e.target.value,true),} )
+            , React.createElement('button', { className: "small-btn add" , style: { marginTop: 8 }, disabled: !gameEditReady||savingGameNote||pendingCount>0||busy, onClick: saveGameNotes,}, savingGameNote ? "Saving…" : "Save Notes")
           )
 
           , React.createElement('div', { className: "card",}
