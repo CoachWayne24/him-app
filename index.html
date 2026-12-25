@@ -5324,8 +5324,45 @@ function RotationBuilder({ teamId, teamName, userId }) {
 const STAT_PRESET_CATEGORIES = ["PTS", "REB", "AST", "STL", "BLK", "TO", "Fouls"];
 
 const reviewPendingGameWrites = new Map();
+function ScopedGameStats({teamId,teamName,userId}) {
+  const [authority,setAuthority]=useState("checking");
+  const [hasVerified,setHasVerified]=useState(false);
+  const turn=useRef(0),alive=useRef(true);
+  const recheck=useCallback(async()=>{
+    const tag=++turn.current;setAuthority("checking");
+    const verified=await confirmCoach(teamId,userId);
+    if(!alive.current||tag!==turn.current)return;
+    if(verified===true){setHasVerified(true);setAuthority("ok");}
+    else {setHasVerified(false);setAuthority("held");}
+  },[teamId,userId]);
+  React.useLayoutEffect(()=>{
+    alive.current=true;recheck();
+    const visible=()=>{if(document.visibilityState==="visible")recheck();};
+    window.addEventListener("focus",recheck);window.addEventListener("online",recheck);document.addEventListener("visibilitychange",visible);
+    return()=>{alive.current=false;++turn.current;window.removeEventListener("focus",recheck);window.removeEventListener("online",recheck);document.removeEventListener("visibilitychange",visible);};
+  },[recheck]);
+  return React.createElement(React.Fragment,null,
+    authority!=="ok"&&React.createElement('div',{className:"card lock-card","role":"status"},React.createElement('div',{className:"lock-title"},authority==="checking"?"Checking coach access…":"Game Stats access unavailable"),
+      authority==="held"&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:recheck},"Check coach access again")),
+    hasVerified&&React.createElement('div',{hidden:authority!=="ok",style:authority!=="ok"?{display:"none"}:undefined},React.createElement(GameStatsTool,{teamId,teamName,userId})));
+}
 function GameStatsTool({ teamId, teamName, userId }) {
   const [roster, setRoster] = useState([]);
+  const [listStatus,setListStatus]=useState({categories:"checking",roster:"checking",games:"checking"});
+  const listSeq=useRef({categories:0,roster:0,games:0});
+  const listReady=Object.values(listStatus).every(x=>x==="ok");
+  const listRead=async(name,query,valid,apply)=>{
+    const tag=++listSeq.current[name];
+    const live=()=>alive.current&&listSeq.current[name]===tag;
+    setListStatus(old=>({...old,[name]:"checking"}));
+    try{
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Access unavailable");
+      const r=await query();
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Access unavailable");
+      if(r?.error||!Array.isArray(r.data)||!valid(r)||new Set(r.data.map(x=>x?.id)).size!==r.data.length||r.data.some(x=>!x||typeof x.id!=="string"||!x.id||x.team_id!==teamId))throw Error("Data unavailable");
+      apply(r.data);setListStatus(old=>({...old,[name]:"ok"}));
+    }catch(e){if(live()){apply([]);setListStatus(old=>({...old,[name]:"held"}));}}
+  };
   const [categories, setCategories] = useState([]);
   const [categoriesLoaded, setCategoriesLoaded] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState("");
@@ -5365,25 +5402,28 @@ function GameStatsTool({ teamId, teamName, userId }) {
   const [writeHeld,setWriteHeld]=useState(false);
   const entrySnapshot=useRef(entries);entrySnapshot.current=entries;
   useEffect(()=>{setPendingCount(0);setWriteHeld(reviewPendingGameWrites.has(scopeKey));},[visit]);
-  const dataReady=activeGameId!==null&&verifiedEntries===visit&&verifiedPlayers===visit&&entriesLoaded&&gamePlayersLoaded;
+  const editGate=useRef(false);
+  const currentCoachForEdit=async()=>listReady&&alive.current&&visitRef.current===visit&&await confirmCoach(teamId,userId)===true&&alive.current&&visitRef.current===visit;
+  const dataReady=listReady&&activeGameId!==null&&verifiedEntries===visit&&verifiedPlayers===visit&&entriesLoaded&&gamePlayersLoaded;
 
 
   const loadCategories = useCallback(async () => {
     setCategoriesLoaded(false);
-    const { data } = await sb.from("stat_categories").select("*").eq("team_id", teamId).order("sort_order");
-    setCategories(data || []);
-    setCategoriesLoaded(true);
-  }, [teamId]);
+    await listRead("categories",()=>sb.from("stat_categories").select("*",{count:"exact"}).eq("team_id",teamId).order("sort_order"),
+      r=>r.count===r.data.length&&r.data.every(x=>typeof x?.name==="string"),setCategories);
+    if(alive.current)setCategoriesLoaded(true);
+  }, [teamId,userId]);
   useEffect(() => { loadCategories(); }, [loadCategories]);
 
-  useEffect(() => {
-    (async () => {
-      const { data } = await sb.from("team_roster").select("*").eq("team_id", teamId).order("created_at");
-      setRoster(data || []);
-    })();
-  }, [teamId]);
+  const loadRosterForStats=useCallback(()=>listRead("roster",()=>sb.from("team_roster").select("*",{count:"exact"}).eq("team_id",teamId).order("created_at"),
+    r=>r.count===r.data.length&&r.data.every(x=>typeof x?.name==="string"),setRoster),[teamId,userId]);
+  useEffect(()=>{loadRosterForStats();},[loadRosterForStats]);
 
   const addPresetCategories = async () => {
+    if(editGate.current||writeRef.current.busy)return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     setBusy(true);
     try {
       const rows = STAT_PRESET_CATEGORIES.map((name, i) => ({ team_id: teamId, name, sort_order: i, created_by: userId }));
@@ -5392,9 +5432,14 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not add categories.");
     } finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const addCategory = async () => {
+    if(editGate.current||writeRef.current.busy)return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     if (!newCategoryName.trim()) return;
     setBusy(true);
     try {
@@ -5405,24 +5450,34 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not add category.");
     } finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const removeCategory = async (id) => {
+    if(editGate.current||writeRef.current.busy)return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     setBusy(true);
     try { await sb.from("stat_categories").delete().eq("id", id); await loadCategories(); }
     catch (ex) { alert(ex.message || "Could not remove category."); }
     finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const loadGames = useCallback(async () => {
     setGamesLoaded(false);
-    const { data } = await sb.from("games").select("*").eq("team_id", teamId).order("game_date", { ascending: false }).limit(20);
-    setGames(data || []);
-    setGamesLoaded(true);
-  }, [teamId]);
+    await listRead("games",()=>sb.from("games").select("*",{count:"exact"}).eq("team_id",teamId).order("game_date",{ascending:false}).limit(20),
+      r=>Number.isSafeInteger(r.count)&&r.count>=0&&r.data.length===Math.min(20,r.count)&&r.data.every(x=>typeof x?.game_date==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(x.game_date)),setGames);
+    if(alive.current)setGamesLoaded(true);
+  }, [teamId,userId]);
   useEffect(() => { loadGames(); }, [loadGames]);
 
   const createGame = async () => {
+    if(editGate.current||writeRef.current.busy)return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     setBusy(true);
     try {
       const { data, error } = await sb.from("games").insert({ team_id: teamId, opponent_name: newOpponent.trim() || null, game_date: newGameDate, created_by: userId }).select().single();
@@ -5433,6 +5488,7 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not create game.");
     } finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const loadGamePlayers = useCallback(async () => {
@@ -5492,6 +5548,10 @@ function GameStatsTool({ teamId, teamName, userId }) {
   }, [activeGameId, loadEntries]);
 
   const addGamePlayer = async (side) => {
+    if(editGate.current||writeRef.current.busy)return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     setBusy(true);
     try {
       let payload;
@@ -5510,16 +5570,26 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not add player.");
     } finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const removeGamePlayer = async (id) => {
+    if(editGate.current||writeRef.current.busy)return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     setBusy(true);
     try { await sb.from("game_players").delete().eq("id", id); await loadGamePlayers(); if (selectedPlayerId === id) setSelectedPlayerId(null); }
     catch (ex) { alert(ex.message || "Could not remove player."); }
     finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const addFullRoster = async () => {
+    if(editGate.current||writeRef.current.busy)return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     const toAdd = roster.filter((r) => !rosterIdsInGame.has(r.id));
     if (toAdd.length === 0) return;
     setBusy(true);
@@ -5531,6 +5601,7 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not add the full roster.");
     } finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const runStatQueue=async(state)=>{
@@ -5579,7 +5650,7 @@ function GameStatsTool({ teamId, teamName, userId }) {
     }
   };
   const setStat = (gamePlayerId,categoryId,newValue) => {
-    if(!dataReady||visitRef.current!==visit||!gamePlayers.some(p=>p.id===gamePlayerId&&p.game_id===activeGameId&&p.team_id===teamId)||!categories.some(c=>c.id===categoryId&&c.team_id===teamId)||!Number.isSafeInteger(newValue))return;
+    if(editGate.current||!dataReady||visitRef.current!==visit||!gamePlayers.some(p=>p.id===gamePlayerId&&p.game_id===activeGameId&&p.team_id===teamId)||!categories.some(c=>c.id===categoryId&&c.team_id===teamId)||!Number.isSafeInteger(newValue))return;
     const prior=reviewPendingGameWrites.get(visit.key);
     if(prior&&prior.visit!==visit)return;
     let state=writeRef.current;
@@ -5623,6 +5694,10 @@ function GameStatsTool({ teamId, teamName, userId }) {
   useEffect(() => { setTeamScoreDraft(_nullishCoalesce(_optionalChain([activeGame, 'optionalAccess', _67 => _67.team_score]), () => ( ""))); setOppScoreDraft(_nullishCoalesce(_optionalChain([activeGame, 'optionalAccess', _68 => _68.opponent_score]), () => ( ""))); }, [activeGameId]); // eslint-disable-line
 
   const saveGameNotes = async () => {
+    if(editGate.current||writeRef.current.busy)return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     if (!activeGameId) return;
     setSavingGameNote(true);
     try {
@@ -5632,9 +5707,14 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not save notes.");
     } finally { setSavingGameNote(false); }
+    }finally{editGate.current=false;}
   };
 
   const saveFinalScore = async () => {
+    if(editGate.current||writeRef.current.busy)return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     if (!activeGameId) return;
     setSavingScore(true);
     try {
@@ -5647,8 +5727,12 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not save the score.");
     } finally { setSavingScore(false); }
+    }finally{editGate.current=false;}
   };
 
+  if(!listReady)return React.createElement('div',{className:"card lock-card",role:"status"},
+    React.createElement('div',{className:"lock-title"},Object.values(listStatus).includes("held")?"Game Stats data unavailable":"Checking Game Stats…"),
+    Object.values(listStatus).includes("held")&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:()=>{loadCategories();loadRosterForStats();loadGames();}},"Check game lists again"));
   return (
     React.createElement('div', null
       , React.createElement('div', { className: "card",}
@@ -11600,7 +11684,7 @@ if (status !== "pending") {
                       , coachTeams.map((t) => React.createElement('button', { key: t.id, className: `chip ${activeId === t.id ? "active" : ""}`, onClick: () => setActiveCoachTeamId(t.id),}, t.name))
                     )
                   )
-                  , React.createElement(GameStatsTool, { key: activeTeamObj.id, teamId: activeTeamObj.id, teamName: activeTeamObj.name, userId: gSession.user.id,} )
+                  , gSession?.user?.id ? React.createElement(ScopedGameStats,{key:JSON.stringify([gSession.user.id,activeTeamObj.id]),teamId:activeTeamObj.id,teamName:activeTeamObj.name,userId:gSession.user.id}) : React.createElement('div',{className:"card lock-card"},"Sign in to open Game Stats.")
                 )
               );
             })()
