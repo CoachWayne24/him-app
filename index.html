@@ -5323,6 +5323,7 @@ function RotationBuilder({ teamId, teamName, userId }) {
 
 const STAT_PRESET_CATEGORIES = ["PTS", "REB", "AST", "STL", "BLK", "TO", "Fouls"];
 
+const reviewPendingGameWrites = new Map();
 function GameStatsTool({ teamId, teamName, userId }) {
   const [roster, setRoster] = useState([]);
   const [categories, setCategories] = useState([]);
@@ -5350,6 +5351,22 @@ function GameStatsTool({ teamId, teamName, userId }) {
   const [teamScoreDraft, setTeamScoreDraft] = useState("");
   const [oppScoreDraft, setOppScoreDraft] = useState("");
   const [savingScore, setSavingScore] = useState(false);
+  const scopeKey=JSON.stringify([teamId,userId,activeGameId]);
+  const visitRef=useRef({key:scopeKey,generation:0});
+  if(visitRef.current.key!==scopeKey)visitRef.current={key:scopeKey,generation:visitRef.current.generation+1};
+  const visit=visitRef.current;
+  const alive=useRef(false);
+  useEffect(()=>{alive.current=true;return()=>{alive.current=false;};},[]);
+  const entrySeq=useRef(0),playerSeq=useRef(0);
+  const [verifiedEntries,setVerifiedEntries]=useState(null);
+  const [verifiedPlayers,setVerifiedPlayers]=useState(null);
+  const writeRef=useRef({visit:null,queue:[],busy:false,hold:false,desired:{}});
+  const [pendingCount,setPendingCount]=useState(0);
+  const [writeHeld,setWriteHeld]=useState(false);
+  const entrySnapshot=useRef(entries);entrySnapshot.current=entries;
+  useEffect(()=>{setPendingCount(0);setWriteHeld(reviewPendingGameWrites.has(scopeKey));},[visit]);
+  const dataReady=activeGameId!==null&&verifiedEntries===visit&&verifiedPlayers===visit&&entriesLoaded&&gamePlayersLoaded;
+
 
   const loadCategories = useCallback(async () => {
     setCategoriesLoaded(false);
@@ -5419,24 +5436,52 @@ function GameStatsTool({ teamId, teamName, userId }) {
   };
 
   const loadGamePlayers = useCallback(async () => {
-    if (!activeGameId) { setGamePlayers([]); setGamePlayersLoaded(true); return; }
-    setGamePlayersLoaded(false);
-    const { data } = await sb.from("game_players").select("*").eq("game_id", activeGameId).order("created_at");
-    setGamePlayers(data || []);
-    setGamePlayersLoaded(true);
-  }, [activeGameId]);
-  useEffect(() => { loadGamePlayers(); setSelectedPlayerId(null); }, [loadGamePlayers]);
+    const captured=visitRef.current;
+    if(captured.key!==JSON.stringify([teamId,userId,activeGameId]))return;
+    const request=++playerSeq.current;
+    const live=()=>alive.current&&visitRef.current===captured&&playerSeq.current===request;
+    if(!activeGameId){setGamePlayers([]);setGamePlayersLoaded(true);setVerifiedPlayers(null);return;}
+    setGamePlayersLoaded(false);setVerifiedPlayers(null);
+    try{
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Players unavailable");
+      const r=await sb.from("game_players").select("*",{count:"exact"}).eq("game_id",activeGameId).eq("team_id",teamId).order("created_at");
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Players unavailable");
+      if(r?.error||!Array.isArray(r?.data)||r.count!==r.data.length)throw Error("Players unavailable");
+      const ids=new Set();
+      for(const x of r.data){if(!x||typeof x.id!=="string"||ids.has(x.id)||x.game_id!==activeGameId||x.team_id!==teamId||!["us","opponent"].includes(x.side))throw Error("Players unavailable");ids.add(x.id);}
+      setGamePlayers(r.data);setVerifiedPlayers(captured);
+    }catch(e){if(live())setGamePlayers([]);}
+    finally{if(live())setGamePlayersLoaded(true);}
+  },[teamId,userId,activeGameId]);
+  useEffect(()=>{loadGamePlayers();setSelectedPlayerId(null);},[loadGamePlayers]);
 
   const loadEntries = useCallback(async () => {
-    if (!activeGameId) { setEntries({}); setEntriesLoaded(true); return; }
-    setEntriesLoaded(false);
-    const { data } = await sb.from("game_stat_entries").select("*").eq("game_id", activeGameId);
-    const map = {};
-    (data || []).forEach((e) => { map[`${e.game_player_id}:${e.category_id}`] = { id: e.id, value: e.value }; });
-    setEntries(map);
-    setEntriesLoaded(true);
-  }, [activeGameId]);
-  useEffect(() => { loadEntries(); }, [loadEntries]);
+    const captured=visitRef.current;
+    if(captured.key!==JSON.stringify([teamId,userId,activeGameId]))return;
+    const prior=reviewPendingGameWrites.get(captured.key);
+    if(prior&&prior.visit!==captured){setVerifiedEntries(null);setEntriesLoaded(true);setWriteHeld(true);return;}
+    if(writeRef.current.visit===captured&&writeRef.current.busy)return;
+    const request=++entrySeq.current;
+    const live=()=>alive.current&&visitRef.current===captured&&entrySeq.current===request;
+    if(!activeGameId){setEntries({});setEntriesLoaded(true);setVerifiedEntries(null);return;}
+    setEntriesLoaded(false);setVerifiedEntries(null);
+    try{
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Stats unavailable");
+      const r=await sb.from("game_stat_entries").select("*",{count:"exact"}).eq("game_id",activeGameId).eq("team_id",teamId);
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Stats unavailable");
+      if(r?.error||!Array.isArray(r?.data)||r.count!==r.data.length)throw Error("Stats unavailable");
+      const map={},ids=new Set();
+      for(const e of r.data){
+        if(!e||typeof e.id!=="string"||ids.has(e.id)||e.game_id!==activeGameId||e.team_id!==teamId||typeof e.game_player_id!=="string"||typeof e.category_id!=="string"||!Number.isSafeInteger(e.value)||e.value<0)throw Error("Stats unavailable");
+        const k=e.game_player_id+":"+e.category_id;
+        if(Object.prototype.hasOwnProperty.call(map,k))throw Error("Stats unavailable");
+        ids.add(e.id);map[k]={id:e.id,value:e.value};
+      }
+      setEntries(map);setVerifiedEntries(captured);
+    }catch(e){if(live())setEntries({});}
+    finally{if(live())setEntriesLoaded(true);}
+  },[teamId,userId,activeGameId]);
+  useEffect(()=>{loadEntries();},[loadEntries]);
 
   useEffect(() => {
     if (!activeGameId) return;
@@ -5488,30 +5533,90 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } finally { setBusy(false); }
   };
 
-  const setStat = async (gamePlayerId, categoryId, newValue) => {
-    const clamped = Math.max(0, newValue);
-    const key = `${gamePlayerId}:${categoryId}`;
-    setEntries((prev) => ({ ...prev, [key]: { id: _optionalChain([prev, 'access', _62 => _62[key], 'optionalAccess', _63 => _63.id]), value: clamped } }));
-    try {
-      const { error } = await sb.from("game_stat_entries").upsert(
-        { game_id: activeGameId, team_id: teamId, game_player_id: gamePlayerId, category_id: categoryId, value: clamped, updated_at: new Date().toISOString() },
-        { onConflict: "game_player_id,category_id" }
-      );
-      if (error) throw error;
-    } catch (ex) {
-      alert(ex.message || "Could not save stat.");
+  const runStatQueue=async(state)=>{
+    if(state.busy)return;
+    state.busy=true;
+    const live=()=>alive.current&&visitRef.current===state.visit&&writeRef.current===state;
+    try{
+      while(state.queue.length){
+        if(!live()||state.hold){state.queue=[];break;}
+        const op=state.queue.shift();
+        try{
+          const read=()=>sb.from("game_stat_entries").select("*",{count:"exact"}).eq("game_id",op.game).eq("team_id",op.team).eq("game_player_id",op.player).eq("category_id",op.cat);
+          const same=e=>!!e&&typeof e.id==="string"&&e.id&&e.game_id===op.game&&e.team_id===op.team&&e.game_player_id===op.player&&e.category_id===op.cat;
+          if(await confirmCoach(op.team,op.actor)!==true||!live())throw Error("Stat access unavailable");
+          const before=await read();
+          if(!live())throw Error("Stat visit changed");
+          if(before?.error||!Array.isArray(before.data)||before.count!==before.data.length||before.data.length>1)throw Error("Stat not confirmed");
+          const row=before.data[0];
+          if(op.expectedPresent?(!same(row)||row.value!==op.expectedValue):before.data.length!==0)throw Error("Stat changed. Refresh to review.");
+          if(await confirmCoach(op.team,op.actor)!==true||!live())throw Error("Stat access unavailable");
+          const values={value:op.value,updated_at:new Date().toISOString()};
+          const fields="id,game_id,team_id,game_player_id,category_id,value";
+          const w=row
+            ?await sb.from("game_stat_entries").update(values).eq("id",row.id).eq("game_id",op.game).eq("team_id",op.team).eq("game_player_id",op.player).eq("category_id",op.cat).eq("value",op.expectedValue).select(fields)
+            :await sb.from("game_stat_entries").insert({...values,game_id:op.game,team_id:op.team,game_player_id:op.player,category_id:op.cat}).select(fields);
+          if(w?.error||!Array.isArray(w.data)||w.data.length!==1||!same(w.data[0])||w.data[0].value!==op.value||(row&&w.data[0].id!==row.id))throw Error("Stat not confirmed");
+          if(!live()){state.queue=[];break;}
+          const r=await read();
+          if(await confirmCoach(op.team,op.actor)!==true||!live())throw Error("Stat access unavailable");
+          const e=r?.data?.[0];
+          if(r?.error||r?.count!==1||!Array.isArray(r.data)||r.data.length!==1||!same(e)||e.id!==w.data[0].id||e.value!==op.value)throw Error("Stat not confirmed");
+          setEntries(old=>({...old,[op.key]:{id:e.id,value:e.value}}));
+        }catch(e){
+          state.hold=true;state.queue=[];
+          if(live()){setWriteHeld(true);setVerifiedEntries(null);}
+        }
+        if(live())setPendingCount(state.queue.length+(state.busy?1:0));
+      }
+    }finally{
+      state.busy=false;
+      if(live()){
+        setPendingCount(0);
+        state.desired={};
+        if(!state.hold){reviewPendingGameWrites.delete(state.visit.key);loadEntries();}
+      }
     }
   };
-
-  const bumpStat = (gamePlayerId, categoryId, delta) => {
-    const current = _optionalChain([entries, 'access', _64 => _64[`${gamePlayerId}:${categoryId}`], 'optionalAccess', _65 => _65.value]) || 0;
-    setStat(gamePlayerId, categoryId, current + delta);
+  const setStat = (gamePlayerId,categoryId,newValue) => {
+    if(!dataReady||visitRef.current!==visit||!gamePlayers.some(p=>p.id===gamePlayerId&&p.game_id===activeGameId&&p.team_id===teamId)||!categories.some(c=>c.id===categoryId&&c.team_id===teamId)||!Number.isSafeInteger(newValue))return;
+    const prior=reviewPendingGameWrites.get(visit.key);
+    if(prior&&prior.visit!==visit)return;
+    let state=writeRef.current;
+    if(state.visit!==visit){state={visit,queue:[],busy:false,hold:false,desired:{}};writeRef.current=state;}
+    if(state.hold)return;
+    const value=Math.max(0,newValue),key=gamePlayerId+":"+categoryId;
+    const queued=Object.prototype.hasOwnProperty.call(state.desired,key);
+    const previous=entrySnapshot.current[key];
+    const expectedPresent=queued||!!previous;
+    const expectedValue=queued?state.desired[key]:previous?.value??0;
+    state.desired[key]=value;
+    reviewPendingGameWrites.set(visit.key,state);
+    state.queue.push({game:activeGameId,team:teamId,actor:userId,player:gamePlayerId,cat:categoryId,value,key,expectedPresent,expectedValue});
+    ++entrySeq.current;
+    setPendingCount(state.queue.length+(state.busy?1:0));
+    runStatQueue(state);
+  };
+  const bumpStat=(gamePlayerId,categoryId,delta)=>{
+    const key=gamePlayerId+":"+categoryId,state=writeRef.current;
+    const current=state.visit===visit&&Object.prototype.hasOwnProperty.call(state.desired,key)?state.desired[key]:entrySnapshot.current[key]?.value||0;
+    setStat(gamePlayerId,categoryId,current+delta);
+  };
+  const recheckStats=()=>{
+    const state=writeRef.current;
+    const prior=reviewPendingGameWrites.get(visit.key);
+    if(prior?.busy)return;
+    if(state.visit===visit&&state.busy)return;
+    reviewPendingGameWrites.delete(visit.key);
+    if(state.visit===visit)state.hold=false;
+    setWriteHeld(false);loadGamePlayers();loadEntries();
   };
 
   const activeGame = games.find((g) => g.id === activeGameId) || null;
-  const usPlayers = gamePlayers.filter((p) => p.side === "us");
-  const oppPlayers = gamePlayers.filter((p) => p.side === "opponent");
-  const selectedPlayer = gamePlayers.find((p) => p.id === selectedPlayerId) || null;
+  const scopedPlayers=verifiedPlayers===visit?gamePlayers:[];
+  const usPlayers = scopedPlayers.filter((p) => p.side === "us");
+  const oppPlayers = scopedPlayers.filter((p) => p.side === "opponent");
+  const selectedPlayer = scopedPlayers.find((p) => p.id === selectedPlayerId) || null;
   const rosterIdsInGame = new Set(usPlayers.map((p) => p.roster_id).filter(Boolean));
 
   useEffect(() => { setGameNoteDraft(_optionalChain([activeGame, 'optionalAccess', _66 => _66.notes]) || ""); }, [activeGameId]); // eslint-disable-line
@@ -5637,7 +5742,10 @@ function GameStatsTool({ teamId, teamName, userId }) {
             )
           )
 
-          , categories.length > 0 && gamePlayers.length > 0 && (
+          , pendingCount>0 && React.createElement("div",{className:"lock-note"},"Saving "+pendingCount+" stat change(s). Live totals are last verified; highlighted box-score input is pending.")
+          , writeHeld && React.createElement("div",{className:"lock-note"},"Stat save not confirmed. Queued changes were held, not resent. Check the saved totals before entering more.")
+          , !dataReady && React.createElement("div",{className:"card"},React.createElement("div",{className:"lock-note"},"Game stats could not be verified. Stat entry is held until both reads succeed."),React.createElement("button",{className:"generate-btn",onClick:recheckStats},"Check game stats"))
+          , dataReady && categories.length > 0 && gamePlayers.length > 0 && (
             React.createElement('div', { className: "card",}
               , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Live Stat Entry — Who Did Something?"      )
               , React.createElement('div', { className: "chip-row", style: { marginBottom: 14 },}
@@ -5667,7 +5775,7 @@ function GameStatsTool({ teamId, teamName, userId }) {
             )
           )
 
-          , categories.length > 0 && gamePlayers.length > 0 && (
+          , dataReady && categories.length > 0 && gamePlayers.length > 0 && (
             React.createElement('div', { className: "card",}
               , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Full Box Score (editable)"   )
               , React.createElement('div', { className: "stat-table-wrap",}
@@ -5683,10 +5791,12 @@ function GameStatsTool({ teamId, teamName, userId }) {
                       React.createElement('tr', { key: p.id,}
                         , React.createElement('td', null, p.side === "opponent" ? "🔸 " : "", p.jersey_number ? `#${p.jersey_number} ` : "", p.name)
                         , categories.map((c) => {
-                          const val = _optionalChain([entries, 'access', _71 => _71[`${p.id}:${c.id}`], 'optionalAccess', _72 => _72.value]) || 0;
+                          const cellKey=p.id+":"+c.id, state=writeRef.current;
+                          const isPending=state.visit===visit&&state.busy&&Object.prototype.hasOwnProperty.call(state.desired,cellKey);
+                          const val=isPending?state.desired[cellKey]:(_optionalChain([entries, 'access', _71 => _71[`${p.id}:${c.id}`], 'optionalAccess', _72 => _72.value]) || 0);
                           return (
                             React.createElement('td', { key: c.id,}
-                              , React.createElement('input', { type: "number", min: "0", value: val, onChange: (e) => setStat(p.id, c.id, Number(e.target.value) || 0),} )
+                              , React.createElement('input', { type: "number", min: "0", value: val, "aria-label": isPending?c.name+" pending save":c.name+" confirmed value", title:isPending?"Pending save — not confirmed yet":"Confirmed value", style:isPending?{borderColor:"#D9AE3F"}:undefined, onChange: (e) => setStat(p.id, c.id, Number(e.target.value) || 0),} )
                             )
                           );
                         })
