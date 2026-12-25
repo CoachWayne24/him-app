@@ -3978,24 +3978,49 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
   const [syncCode, setSyncCode] = useState(null);
   const [generatingCode, setGeneratingCode] = useState(false);
 
-  const load = useCallback(async () => {
-    setLoaded(false);
-    const { data } = await sb
-      .from("team_members")
-      .select("user_id, role, player_name, total_minutes, training_streak, stats_synced_at, sync_code, profiles(full_name)")
-      .eq("team_id", teamId)
-      .order("total_minutes", { ascending: false });
-    setRows(data || []);
-    const mine = (data || []).find((r) => r.user_id === userId);
-    if (mine) { setNameDraft(mine.player_name || ""); setLastSynced(mine.stats_synced_at); setSyncCode(mine.sync_code || null); }
-    setLoaded(true);
+  const alive = useRef(false), readTurn = useRef(0);
+  const [loadError, setLoadError] = useState("");
+  const actualActor = async () => {
+    if (!alive.current) return false;
+    try {
+      const a = await sb.auth.getUser();
+      return alive.current && !a.error && a.data?.user?.id === userId;
+    } catch { return false; }
+  };
+  const load = useCallback(async (options = {}) => {
+    const preserveName = options.preserveName === true;
+    const turn = ++readTurn.current;
+    const current = () => alive.current && turn === readTurn.current;
+    setLoaded(false); setRows([]); if (!preserveName) setNameDraft(""); setLastSynced(null); setSyncCode(null); setLoadError("");
+    try {
+      if (!await actualActor() || !current()) throw Error("Team access couldn't be verified.");
+      // Public-to-team progress only; the sync credential is read for the current
+      // account separately and must also be enforced by server permissions.
+      const board = await sb.from("team_members")
+        .select("team_id, user_id, role, player_name, total_minutes, training_streak, profiles(full_name)", { count: "exact" })
+        .eq("team_id", teamId).order("total_minutes", { ascending: false });
+      const own = await sb.from("team_members")
+        .select("team_id, user_id, player_name, stats_synced_at, sync_code", { count: "exact" })
+        .eq("team_id", teamId).eq("user_id", userId);
+      if (!current()) return;
+      if (!await actualActor()) throw Error("Team access couldn't be verified.");
+      if (!current()) return;
+      if (board.error || !Array.isArray(board.data) || board.count !== board.data.length ||
+          !board.data.every(r => r.team_id === teamId && typeof r.user_id === "string") || !board.data.some(r=>r.user_id===userId) || new Set(board.data.map(r=>r.user_id)).size !== board.data.length ||
+          own.error || own.count !== 1 || own.data?.length !== 1 || own.data[0].user_id !== userId || own.data[0].team_id !== teamId) throw Error("Team access couldn't be verified.");
+      const mine = own.data[0];
+      setRows(board.data.map(({user_id,role,player_name,total_minutes,training_streak,profiles})=>({user_id,role,player_name,total_minutes,training_streak,profiles})));
+      if (!preserveName) setNameDraft(mine.player_name || ""); setLastSynced(mine.stats_synced_at); setSyncCode(mine.sync_code || null);
+    } catch (e) { if(current()){setNameDraft("");setLoadError("Couldn't verify the leaderboard. Refresh to try again.");} }
+    finally { if(current())setLoaded(true); }
   }, [teamId, userId]);
 
-  useEffect(() => { load(); }, [load]);
+  React.useLayoutEffect(() => { alive.current=true; load(); return () => { alive.current=false; readTurn.current++; }; }, [load]);
 
   const syncProgress = async () => {
     setSyncing(true);
     try {
+      if (!await actualActor()) throw Error("Account changed. Refresh first.");
       const payload = { total_minutes: myMinutes, training_streak: myStreak, stats_synced_at: new Date().toISOString() };
       if (nameDraft.trim()) payload.player_name = nameDraft.trim();
       const { error } = await sb.from("team_members").update(payload).eq("team_id", teamId).eq("user_id", userId);
@@ -4011,9 +4036,10 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
     try {
       let lastErr = null;
       for (let attempt = 0; attempt < 4; attempt++) {
+        if (!await actualActor()) throw Error("Account changed. Refresh first.");
         const code = genInviteCode();
         const { error } = await sb.from("team_members").update({ sync_code: code }).eq("team_id", teamId).eq("user_id", userId);
-        if (!error) { setSyncCode(code); lastErr = null; break; }
+        if (!error) { lastErr = null; await load({ preserveName: true }); break; }
         lastErr = error;
       }
       if (lastErr) throw lastErr;
@@ -4025,6 +4051,7 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
   const [showSyncOptions, setShowSyncOptions] = useState(false);
 
   if (!loaded) return React.createElement('div', { className: "loading-row",}, "Loading " , teamName, "'s leaderboard…" );
+  if (loadError) return React.createElement('div',{className:"card"}, React.createElement('div',{role:"status"},loadError), React.createElement('button',{className:"small-btn",onClick:load},"Refresh"));
 
   return (
     React.createElement('div', null
@@ -10491,7 +10518,7 @@ if (status !== "pending") {
                         , myTeams.map((t) => React.createElement('button', { key: t.id, className: `chip ${activeId === t.id ? "active" : ""}`, onClick: () => setActiveLeaderboardTeamId(t.id),}, t.name))
                       )
                     )
-                    , React.createElement(LeaderboardPanel, { key: activeTeamObj.id, teamId: activeTeamObj.id, teamName: activeTeamObj.name, userId: gSession.user.id, myMinutes: totalMinutesLogged, myStreak: trainingStreak,} )
+                    , React.createElement(LeaderboardPanel, { key: JSON.stringify([gSession.user.id, activeTeamObj.id, activeTeamObj.role]), teamId: activeTeamObj.id, teamName: activeTeamObj.name, userId: gSession.user.id, myMinutes: totalMinutesLogged, myStreak: trainingStreak,} )
                   )
                 );
               })()
