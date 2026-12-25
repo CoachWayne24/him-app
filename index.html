@@ -7334,6 +7334,20 @@ function App() {
   const [schedule, setSchedule] = useState({});
   const [program, setProgram] = useState(DEFAULT_PROGRAM);
   const [completionLog, setCompletionLog] = useState([]);
+  const trainingReceiptLocks=useRef(new Set());
+  const trainingReceiptView=useRef(null);
+  const trainingReceiptMarkers=useRef(new WeakMap());
+  const trainingRunnerParent=useRef(new WeakMap());
+  const [,trainingReceiptTick]=useState(0);
+  const trainingMarker=(token,kind)=>token&&trainingReceiptMarkers.current.get(token)?.[kind];
+  const setTrainingMarker=(token,kind,status)=>{
+    if(!token)return;
+    const marks=trainingReceiptMarkers.current.get(token)||{};
+    if(status)marks[kind]=status;else delete marks[kind];
+    trainingReceiptMarkers.current.set(token,marks);trainingReceiptTick(n=>n+1);
+  };
+  trainingReceiptView.current={id:activeProfileId,gen:playerScope.gen,plan,runner:runnerDrills,logLoaded:isConfirmed("log"),savedLoaded:isConfirmed("saved")};
+
   const [playerStats, setPlayerStats] = useState([]);
   const [statPreset, setStatPreset] = useState("ft_pct");
   const [statCustomLabel, setStatCustomLabel] = useState("");
@@ -8294,6 +8308,47 @@ if (status !== "pending") {
   const persistSchedule = (next) => savePlayerData("schedule", "weekly-schedule", next, setSchedule);
   const persistProgram = (next) => savePlayerData("program", "training-program", next, setProgram);
   const persistCompletionLog = (next) => savePlayerData("log", "completion-log", next, setCompletionLog);
+  // Training receipts are append-only and confirmed before showing Saved/Logged.
+  // A stale or unknown prior result is held, never blindly replayed.
+  const appendConfirmedTraining=async(group,base,entry,prepend,setState,token)=>{
+    const v=trainingReceiptView.current,key=pKey(base),copyKey=key;
+    const live=()=>trainingReceiptView.current.id===v.id&&trainingReceiptView.current.gen===v.gen&&playerLoadGen.current===v.gen;
+    if(!live()||trainingReceiptLocks.current.has(key))return null;
+    const say=msg=>{if(live())window.alert(msg);};
+    if(!isConfirmed(group)){say("Training history is unavailable. Reload HIM. and check it before trying again.");return null;}
+    const mark=trainingMarker(token,group);
+    if(mark==="confirmed")return {prior:true,view:v};
+    if(mark==="pending"||mark==="unknown"){say("Previous save is unconfirmed. Reload HIM. and check this player's history before trying again.");return null;}
+    trainingReceiptLocks.current.add(key);
+    try{
+      if(!Object.prototype.hasOwnProperty.call(savedCopies.current,copyKey)){say("Previous save is not confirmed. Reload HIM. and check this player's history before trying again.");return null;}
+      const known=savedCopies.current[copyKey],actual=await readRaw(key);
+      if(!live())return null;
+      if(actual!==known){say("Saved training history changed. Reload HIM. and check the history before trying again.");return null;}
+      const before=actual===null?[]:JSON.parse(actual);
+      if(!Array.isArray(before)){say("Saved training history could not be verified.");return null;}
+      const after=prepend?[entry,...before]:[...before,entry],raw=JSON.stringify(after);
+      setTrainingMarker(token,group,"pending");
+      const confirmed=await saveAndConfirm(key,after);
+      if(!confirmed){
+        // Lost acknowledgment: only an exact readback can confirm success.
+        let check;
+        try{check=await readRaw(key);}catch(e){setTrainingMarker(token,group,"unknown");say("Save is unconfirmed. Reload HIM. and check this player's history before trying again.");return null;}
+        if(check===actual){
+          // Verified no change: preserve old confirmed bytes, permit explicit retry.
+          savedCopies.current[copyKey]=actual;setShareCheck(n=>n+1);setTrainingMarker(token,group,null);
+          say("Nothing was saved. Your session is still open; try again when ready.");return null;
+        }
+        if(check!==raw){setTrainingMarker(token,group,"unknown");say("Save is unconfirmed. Reload HIM. and check this player's history before trying again.");return null;}
+        savedCopies.current[copyKey]=raw;setShareCheck(n=>n+1);
+      }
+      setTrainingMarker(token,group,"confirmed");
+      if(live())setState(after);
+      return {before,after,view:v};
+    }catch(e){if(trainingMarker(token,group)==="pending")setTrainingMarker(token,group,"unknown");say("Saved training history could not be verified. Nothing was confirmed.");return null;}
+    finally{trainingReceiptLocks.current.delete(key);}
+  };
+
 
   useEffect(() => {
     document.title = brandLabel === "her" ? "Becoming Her." : "Becoming Him.";
@@ -8312,14 +8367,18 @@ if (status !== "pending") {
     if (statPreset === "custom") { setStatCustomLabel(""); setStatCustomUnit(""); }
   };
   const deleteStatEntry = (entryUid) => persistPlayerStats(playerStats.filter((e) => e.uid !== entryUid));
-  const markComplete = (drillsArr, minutesCompleted) => {
-    const tiersBefore = {};
-    computeBadges(completionLog, mySubmissionIds, goalHistory).forEach((b) => { tiersBefore[b.id] = b.tierIndex; });
+  const markComplete = async (drillsArr, minutesCompleted) => {
     const entry = { date: new Date().toISOString().slice(0, 10), minutes: minutesCompleted, drillCount: drillsArr.length, cats: drillsArr.map((d) => d.cat) };
-    const nextLog = [...completionLog, entry];
-    persistCompletionLog(nextLog);
-    const badgesAfter = computeBadges(nextLog, mySubmissionIds, goalHistory);
-    return badgesAfter.filter((b) => b.tierIndex > (_nullishCoalesce(tiersBefore[b.id], () => ( -1))));
+    const v=trainingReceiptView.current,token=v.runner||v.plan||drillsArr;
+    const receipt=await appendConfirmedTraining("log","completion-log",entry,false,setCompletionLog,token);
+    if(!receipt)return null;
+    const parent=trainingRunnerParent.current.get(token);
+    if(parent)setTrainingMarker(parent,"log","confirmed");
+    if(receipt.prior)return {prior:true,unlocked:[],view:receipt.view};
+    const tiersBefore={};
+    computeBadges(receipt.before,mySubmissionIds,goalHistory).forEach(b=>{tiersBefore[b.id]=b.tierIndex;});
+    const unlocked=computeBadges(receipt.after,mySubmissionIds,goalHistory).filter(b=>b.tierIndex>(tiersBefore[b.id]??-1));
+    return {unlocked,view:receipt.view};
   };
 
   const persistPersonalGoal = (next) => savePlayerData("goal", "personal-goal", next, setPersonalGoal);
@@ -8993,7 +9052,7 @@ if (status !== "pending") {
     if (manualPicks.length === 0) { setError("Add at least one drill to your plan."); return; }
     setError(""); setPlanSaved(false); setPlanCompleted(false);
     if (!withAi) {
-      setNotesById({}); setPlanTitle(goal || "My Custom Session"); setSummary(""); setPlan(manualPicks); return;
+      setNotesById({}); setPlanTitle(goal || "My Custom Session"); setSummary(""); setPlan([...manualPicks]); return;
     }
     setLoading(true);
     try {
@@ -9002,17 +9061,19 @@ if (status !== "pending") {
       const noteMap = {}; (ai.notes || []).forEach((n) => (noteMap[n.id] = n.note));
       setNotesById(noteMap); setPlanTitle(ai.planTitle || "My Custom Session"); setSummary(ai.summary || "");
     } catch (e97) { if(trainingDraftVisit.current!==visit)return;setNotesById({}); setPlanTitle("My Custom Session"); setSummary(""); }
-    setPlan(manualPicks); setLoading(false);
+    setPlan([...manualPicks]); setLoading(false);
   };
 
   const savePlan = async () => {
-    if (!plan) return;
+    if (!plan||planSaved) return;
+    const v=trainingReceiptView.current;
     const entry = { id: uid(), title: planTitle, summary, drills: plan, notesById, createdAt: new Date().toISOString() };
-    await persistSavedPlans([entry, ...savedPlans]);
-    setPlanSaved(true);
+    const receipt=await appendConfirmedTraining("saved","saved-plans",entry,true,setSavedPlans,v.plan);
+    const now=trainingReceiptView.current;
+    if(receipt&&now.id===v.id&&now.gen===v.gen&&now.plan===v.plan)setPlanSaved(true);
   };
   const loadSavedPlan = (entry) => {
-    setPlan(entry.drills); setPlanTitle(entry.title); setSummary(entry.summary);
+    setPlan([...entry.drills]); setPlanTitle(entry.title); setSummary(entry.summary);
     setNotesById(entry.notesById || {}); setPlanSaved(true); setPlanCompleted(false); setTab("auto");
   };
   const deleteSavedPlan = (id) => persistSavedPlans(savedPlans.filter((p) => p.id !== id));
@@ -9079,7 +9140,7 @@ if (status !== "pending") {
       setNotesById({});
       setPlanTitle(entry.title);
       setSummary("");
-      setPlan(entry.drills);
+      setPlan([...entry.drills]);
       setPlanSaved(false); setPlanCompleted(false);
       setTab("auto");
     }
@@ -13214,22 +13275,24 @@ if (status !== "pending") {
           drills: plan,
           notesById: notesById,
           onSave: savePlan,
-          saved: planSaved,
+          saved: planSaved||trainingMarker(plan,'saved')==='confirmed',
           canSave: isPro,
-          completed: planCompleted,
-          onMarkComplete: (drillsArr, minutes) => { const unlocked = markComplete(drillsArr, minutes); setPlanCompleted(true); setCelebration({ minutes, newBadges: unlocked }); },
-          onRunPractice: (drills) => setRunnerDrills(drills.map((d) => ({ ...d, uid: d.uid || uid() }))),}
+          completed: planCompleted||trainingMarker(plan,'log')==='confirmed',
+          onMarkComplete: async (drillsArr, minutes) => {
+            if(planCompleted)return;
+            const v=trainingReceiptView.current,receipt=await markComplete(drillsArr,minutes),now=trainingReceiptView.current;
+            if(receipt&&now.id===v.id&&now.gen===v.gen&&now.plan===v.plan){setPlanCompleted(true);if(!receipt.prior)setCelebration({minutes,newBadges:receipt.unlocked});}
+          },
+          onRunPractice: (drills) => { const r=drills.map(d=>({...d,uid:d.uid||uid()}));trainingRunnerParent.current.set(r,plan);setRunnerDrills(r); },}
         )
       )
       , runnerDrills && (
         React.createElement(PracticeRunner, {
           drills: runnerDrills,
           onExit: () => setRunnerDrills(null),
-          onFinish: (drillsArr, minutes) => {
-            const unlocked = markComplete(drillsArr, minutes);
-            setPlanCompleted(true);
-            setCelebration({ minutes, newBadges: unlocked });
-            setRunnerDrills(null);
+          onFinish: async (drillsArr, minutes) => {
+            const v=trainingReceiptView.current,receipt=await markComplete(drillsArr,minutes),now=trainingReceiptView.current;
+            if(receipt&&now.id===v.id&&now.gen===v.gen&&now.runner===v.runner){setPlanCompleted(true);if(!receipt.prior)setCelebration({minutes,newBadges:receipt.unlocked});setRunnerDrills(null);}
           },}
         )
       )
