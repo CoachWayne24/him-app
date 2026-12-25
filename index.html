@@ -2113,6 +2113,106 @@ function decodeCourtDetails(r,rows,team,user,role){
  return {status:"ok",rows:rows.map(e=>map.has(e.id)?{...e,...map.get(e.id)}:e)};
 }
 
+// Local review-only media links: no fetch or embed, no raw calendar notes.
+function safeGameMediaURL(x){
+ if(typeof x!=="string"||x.length>2048||!/^https:\/\/[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,}(?::443)?(?:[/?#][^\s]*)?$/.test(x)||/[\\\x00-\x20\x7f]/.test(x))return false;
+ try{const u=new URL(x),host=u.hostname.toLowerCase(),labels=host.split(".");
+ return u.protocol==="https:"&&!u.username&&!u.password&&!u.port&&labels.every(l=>l.length<=63&&/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(l))&&!/\.(local|localhost|internal|lan|home|testinvalid)$/.test(host)&&!/^\d+(?:\.\d+)+$/.test(host);}
+ catch{return false;}
+}
+const mediaFields=["watch_url","film_url"];
+const mediaLabel=k=>k==="watch_url"?"Watch Live":"Watch Film";
+function decodeMediaReceipt(r,a){
+ if(courtDenied(r))return "denied";
+ const d=r?.data,b=a.review;
+ if(r?.error||!b||!courtFields(d,["team_id","viewer_id","role","event_id","attempt_id","expected_revision","field","outcome","value","applied_revision"])||d.team_id!==a.team||d.viewer_id!==a.user||d.role!=="coach"||d.event_id!==a.event.id||d.attempt_id!==a.attempt||d.expected_revision!==b.expected||d.field!==a.field)return "unknown";
+ if(d.outcome==="rejected"&&d.value===null&&d.applied_revision===null)return "rejected";
+ if(d.outcome!=="applied"||d.value!==b.value||!courtRevision(d.applied_revision)||d.applied_revision===null||BigInt(d.applied_revision)<=BigInt(b.expected))return "unknown";
+ return "applied";
+}
+function useNativeMediaChange(sb,user,team,role,schedule){
+ const owner=useRef({user,scope:null,visit:0,records:new Map()}),mounted=useRef(true),active=useRef(null),[,render]=useState(0);
+ useEffect(()=>{mounted.current=true;return()=>{mounted.current=false;owner.current.records.clear();};},[]);
+ if(owner.current.user!==user)owner.current={user,scope:null,visit:owner.current.visit+1,records:new Map()};
+ const s=owner.current,key=user&&team&&role==="coach"?JSON.stringify([user,team]):null;
+ const pending=a=>["sending","unknown","checking"].includes(a?.state);
+ if(s.scope!==key){const prev=s.records.get(s.scope);if(prev)for(const [id,a] of prev)if(!pending(a))prev.delete(id);s.scope=key;s.visit++;}
+ if(user&&team&&(role!=="coach"||schedule.status==="denied"))s.records.delete(JSON.stringify([user,team]));
+ let records=key?s.records.get(key):null;
+ if(key&&!records&&schedule.status!=="denied"){records=new Map();s.records.set(key,records);}
+ const visit=s.visit;active.current={key,records,schedule};
+ const current=()=>mounted.current&&owner.current===s&&s.scope===key&&s.visit===visit&&!!records&&s.records.get(key)===records;
+ const owns=a=>mounted.current&&owner.current===s&&s.records.get(key)===records&&records?.get(a.event.id)===a;
+ const update=()=>{if(mounted.current)render(v=>v+1);};
+ const fresh=()=>current()&&active.current.schedule.canAct();
+ // court_revision is the v5 wire alias; backend design must use one shared event-level revision.
+ const live=id=>active.current.schedule.events.find(e=>e.id===id&&e.team_id===team&&e.event_type==="game"&&e.court_revision!==null&&courtRevision(e.court_revision));
+ const matches=(a,e)=>e&&e.id===a.event.id&&e.court_revision===a.event.court_revision&&e.location===a.event.location&&e.start_time===a.event.start_time&&e.title===a.event.title&&e.court_note===a.event.court_note&&mediaFields.every(k=>e[k]===a.event[k]);
+ const open=(id,field)=>{
+  if(!fresh()||!mediaFields.includes(field)||records.has(id)||[...records.values()].some(a=>!["applied","rejected","stale"].includes(a.state)))return;
+  const e=live(id);if(!e)return;
+  records.set(id,{user,team,event:{...e},field,value:e[field]??"",review:null,state:"edit",notice:""});update();
+ };
+ const set=(id,v)=>{const a=records?.get(id);if(!current()||!a||pending(a)||!["edit","review"].includes(a.state))return;a.value=v;a.review=null;a.state="edit";a.notice="";update();};
+ const review=(id,clear=false)=>{
+  const a=records?.get(id);if(!fresh()||!a||!["edit","review"].includes(a.state))return;
+  const value=clear?null:a.value;
+  if(value===a.event[a.field]||!clear&&!safeGameMediaURL(value))return;
+  if(!matches(a,live(id))){a.state="stale";a.review=null;a.notice="Game changed. Reopen to review the current links.";update();return;}
+  a.review={expected:a.event.court_revision,value};a.state="review";a.notice="";update();
+ };
+ const finish=async(a,r)=>{
+  if(!owns(a))return;
+  if(!current()||!active.current.schedule.canRead()){a.state="unknown";a.notice="Change not confirmed. Check status before posting again.";update();return;}
+  const result=decodeMediaReceipt(r,a);
+  if(result==="applied"||result==="rejected"){
+   a.state=result;a.notice=result==="applied"?"Link change confirmed.":"Link change rejected. Reopen and review the latest game.";
+   if(active.current.key===key&&active.current.records===records){const p=active.current.schedule.loadEvents();update();await p;}else update();
+  }else{a.state="unknown";a.notice="Link change not confirmed. Check status before posting again.";update();if(result==="denied"&&active.current.key===key&&active.current.records===records)await active.current.schedule.loadEvents();}
+ };
+ const confirm=async id=>{
+  const a=records?.get(id);if(!fresh()||a?.state!=="review"||!a.review)return;
+  if(!matches(a,live(id))){a.state="stale";a.review=null;a.notice="Game changed. Reopen to review the current links.";update();return;}
+  a.state="sending";a.attempt=crypto.randomUUID();a.notice="Checking coach access…";update();
+  const authorized=await confirmCoach(team,user);
+  if(!owns(a))return;
+  if(authorized!==true||!fresh()||!matches(a,live(id))){a.state="rejected";a.notice="Link change not sent. Recheck coach access and the current game.";update();return;}
+  a.notice="Posting link change…";update();
+  let r;try{r=await sb.rpc("review_set_game_media_v1",{_team_id:team,_event_id:id,_expected_revision:a.review.expected,_field:a.field,_value:a.review.value,_attempt_id:a.attempt});}catch{r=null}
+  await finish(a,r);
+ };
+ const check=async id=>{
+  const a=records?.get(id);if(!fresh()||a?.state!=="unknown")return;
+  a.state="checking";a.notice="Checking link change…";update();
+  const authorized=await confirmCoach(team,user);
+  if(!owns(a))return;
+  if(authorized!==true||!fresh()){a.state="unknown";a.notice="Could not verify coach access. Check status after refreshing.";update();return;}
+  let r;try{r=await sb.rpc("review_game_media_receipt_v1",{_team_id:team,_event_id:id,_attempt_id:a.attempt});}catch{r=null}
+  await finish(a,r);
+ };
+ const cancel=id=>{if(current()&&!pending(records.get(id))){records.delete(id);update();}};
+ return{record:id=>current()?records?.get(id):null,pending:id=>pending(records?.get(id)),open,set,review,confirm,check,cancel};
+}
+
+function decodeMediaDetails(r,rows,team,user,role){
+ if(courtDenied(r))return {status:"denied"};
+ const d=r?.data,games=rows.filter(e=>e.event_type==="game");
+ if(r?.error||!courtFields(d,["team_id","viewer_id","role","complete","event_count","events"]))return {status:"error"};
+ if(d.team_id!==team||d.viewer_id!==user||d.role!==role)return {status:"denied"};
+ if(d.complete!==true||d.event_count!==games.length||!Array.isArray(d.events)||d.events.length!==games.length)return {status:"error"};
+ const map=new Map();
+ for(const e of d.events){
+  if(!courtFields(e,["id","team_id","title","event_type","start_time","location","court_revision","watch_url","film_url"]))return {status:"error"};
+  if(e.team_id!==team)return {status:"denied"};
+  const orig=games.find(g=>g.id===e.id);
+  if(!orig||map.has(e.id)||e.title!==orig.title||e.event_type!=="game"||typeof e.start_time!=="string"||!Number.isFinite(Date.parse(e.start_time))||Date.parse(e.start_time)!==Date.parse(orig.start_time)||e.location!==orig.location||e.court_revision!==orig.court_revision)return {status:"error"};
+  if(role==="coach"?!courtRevision(e.court_revision):e.court_revision!==null)return {status:role==="coach"?"error":"denied"};
+  if(![e.watch_url,e.film_url].every(x=>x===null||safeGameMediaURL(x)))return {status:"error"};
+  map.set(e.id,{watch_url:e.watch_url,film_url:e.film_url});
+ }
+ return {status:"ok",rows:rows.map(e=>map.has(e.id)?{...e,...map.get(e.id)}:e)};
+}
+
 function GroupsHub({ session, onSignOut, initialView }) {
   const [groupsView, setGroupsView] = useState(initialView === "parentview" ? "parentview" : "profile"); // "profile" | "chats" | "parentview"
   const [showParentView, setShowParentView] = useState(false);
@@ -2184,6 +2284,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const scheduleTurn = useRef(0); // only the newest read may show its result
   const [courtRead,setCourtRead]=useState({visit:null,turn:null,status:"loading",rows:[]});
   const courtVerified=useRef(null);
+  const [mediaRead,setMediaRead]=useState({visit:null,turn:null,status:"loading",rows:[]});
+  const mediaVerified=useRef(null);
   const [rsvpSave, setRsvpSave] = useState({}); // account + event -> { saving, note }
   const [deletingEventId, setDeletingEventId] = useState(null); // asking before a delete
   const [deleteNote, setDeleteNote] = useState("");
@@ -2261,8 +2363,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const loadEvents = useCallback(async () => {
     if (visit !== scheduleVisit.current.n) return; // an old copy of this function, from an earlier visit
     const turn = ++scheduleTurn.current;
-    courtVerified.current=null;
-    setCourtRead({visit,turn,status:"loading",rows:[]});
+    courtVerified.current=null;mediaVerified.current=null;
+    setCourtRead({visit,turn,status:"loading",rows:[]});setMediaRead({visit,turn,status:"loading",rows:[]});
     const teamId = activeTeamId, scope = scheduleScope;
     if (scheduleShown.current !== visit) {
       // First read of this visit. Nothing from the last account, team or role stays, however the read goes.
@@ -2320,6 +2422,16 @@ function GroupsHub({ session, onSignOut, initialView }) {
     }
     if(decoded.status!=="ok"||who?.error||who?.data?.user?.id!==userId){setCourtRead({visit,turn,status:"held",rows:[]});return;}
     courtVerified.current={visit,turn,rows:decoded.rows};setCourtRead({visit,turn,status:"ok",rows:decoded.rows});
+    let mediaResult;try{mediaResult=await sb.rpc("review_pilot_media_details_v1",{_team_id:teamId,_event_ids:games.map(e=>e.id)});}catch(e){mediaResult=null;}
+    if(visit!==scheduleVisit.current.n||turn!==scheduleTurn.current)return;
+    const media=decodeMediaDetails(mediaResult,decoded.rows,teamId,userId,activeTeam.role);
+    let mediaWho=null;try{mediaWho=await sb.auth.getUser();}catch(e){}
+    if(visit!==scheduleVisit.current.n||turn!==scheduleTurn.current)return;
+    if(media.status==="denied"||(mediaWho?.data?.user&&mediaWho.data.user.id!==userId)){
+      courtVerified.current=null;setEvents([]);setRsvpMap({});setScheduleRead({scope,visit,status:"denied"});setCourtRead({visit,turn,status:"denied",rows:[]});setMediaRead({visit,turn,status:"denied",rows:[]});return;
+    }
+    if(media.status!=="ok"||mediaWho?.error||mediaWho?.data?.user?.id!==userId){setMediaRead({visit,turn,status:"held",rows:[]});return;}
+    mediaVerified.current={visit,turn,rows:media.rows};setMediaRead({visit,turn,status:"ok",rows:media.rows});
   }, [scheduleScope, visit]);
   // Saves finish later, maybe after a switch. They always refresh whatever is on screen by then.
   const latestLoadEvents = useRef(loadEvents);
@@ -2380,7 +2492,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const eventProblem = (r) => (r.result === "unknown" ? "We couldn't confirm whether that saved. Check your connection, then tap the button again. It won't be added twice." : r.message || "That didn't save. Please try again.");
 
   const createEvent = async () => {
-    if(courtBusy)return;
+    if(courtBusy||mediaBusy)return;
     if(!currentEventForm||(scheduleHere==="loading"||scheduleHere==="denied")||visit!==scheduleVisit.current.n||eventWriter.current!==null)return;
     if (!newEventTitle.trim() || !newEventDate || !newEventTime || !activeTeamId) return;
     const operation={visit};eventWriter.current=operation;setEventWriting(true);
@@ -2400,7 +2512,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const importBulkEvents = async () => {
-    if(courtBusy)return;
+    if(courtBusy||mediaBusy)return;
     if(!currentEventForm||(scheduleHere==="loading"||scheduleHere==="denied")||visit!==scheduleVisit.current.n||eventWriter.current!==null)return;
     const lines = bulkEventsText.split("\n").map((l) => l.trim()).filter(Boolean);
     if (lines.length === 0) return;
@@ -2441,7 +2553,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const deleteEvent = async (eventId) => {
-    if(courtBusy)return;
+    if(courtBusy||mediaBusy)return;
     setBusy(true); setDeleteNote("");
     let gone = null;
     try {
@@ -2485,8 +2597,13 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const canReadCourt=()=>visit===scheduleVisit.current.n&&scheduleVisit.current.scope===scheduleScope&&scheduleHere==="ok"&&courtVerified.current?.visit===visit&&courtVerified.current?.turn===scheduleTurn.current;
   const courtFresh=canReadCourt()&&courtRead.visit===visit&&courtRead.turn===scheduleTurn.current&&courtRead.status==="ok";
   const courtChange=useNativeCourtChange(sb,userId,activeTeamId,activeTeam?.role,{status:courtRead.visit===visit&&courtRead.status==="denied"?"denied":scheduleHere,
-    events:courtFresh?courtRead.rows:[],canRead:canReadCourt,canAct:()=>canReadCourt()&&!eventWriting&&eventWriter.current===null&&!busy,loadEvents:()=>latestLoadEvents.current()});
+    events:courtFresh?courtRead.rows:[],canRead:canReadCourt,canAct:()=>canReadCourt()&&!eventWriting&&eventWriter.current===null&&!busy&&!mediaBusy,loadEvents:()=>latestLoadEvents.current()});
   const courtBusy=upcomingEvents.some(e=>courtChange.record(e.id)&&!["applied","rejected","stale"].includes(courtChange.record(e.id).state));
+  const canReadMedia=()=>canReadCourt()&&mediaVerified.current?.visit===visit&&mediaVerified.current?.turn===scheduleTurn.current;
+  const mediaFresh=canReadMedia()&&mediaRead.visit===visit&&mediaRead.turn===scheduleTurn.current&&mediaRead.status==="ok";
+  const mediaChange=useNativeMediaChange(sb,userId,activeTeamId,activeTeam?.role,{status:mediaRead.visit===visit&&mediaRead.status==="denied"?"denied":scheduleHere,
+    events:mediaFresh?mediaRead.rows:[],canRead:canReadMedia,canAct:()=>canReadMedia()&&!courtBusy&&!eventWriting&&eventWriter.current===null&&!busy,loadEvents:()=>latestLoadEvents.current()});
+  const mediaBusy=upcomingEvents.some(e=>mediaChange.record(e.id)&&!["applied","rejected","stale"].includes(mediaChange.record(e.id).state));
   const [urgentBanner, setUrgentBanner] = useState(null);
   const loadUrgentBanner = useCallback(async () => {
     if (!activeTeamId || myGroupIds.size === 0) { setUrgentBanner(null); return; }
@@ -3275,8 +3392,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
             , React.createElement('div', { className: "field-label", style: { marginBottom: 0 },}, "Upcoming Events" )
             , _optionalChain([activeTeam, 'optionalAccess', _36 => _36.role]) === "coach" && (
               React.createElement('div', { style: { display: "flex", gap: 8 },}
-                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting||courtBusy, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
-                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting||courtBusy, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting||courtBusy||mediaBusy, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting||courtBusy||mediaBusy, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
               )
             )
           )
@@ -3293,11 +3410,11 @@ function GroupsHub({ session, onSignOut, initialView }) {
                   , bulkEventsErrors.map((e, i) => React.createElement('div', { key: i,}, e))
                 )
               )
-              , React.createElement('button', { className: "generate-btn", disabled: busy||eventWriting||courtBusy||scheduleHere==="loading"||scheduleHere==="denied", onClick: importBulkEvents,}, eventWriting ? "Importing…" : "Import Events")
+              , React.createElement('button', { className: "generate-btn", disabled: busy||eventWriting||courtBusy||mediaBusy||scheduleHere==="loading"||scheduleHere==="denied", onClick: importBulkEvents,}, eventWriting ? "Importing…" : "Import Events")
             )
           )
           , currentEventForm && scheduleHere!=="denied" && showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
-            React.createElement(CalendarUpload, { key: `${scheduleScope}:${visit}`, events: upcomingEvents, store: `calendar-imports:${userId}:${activeTeamId}`, disabled: busy || courtBusy || scheduleHere !== "ok",
+            React.createElement(CalendarUpload, { key: `${scheduleScope}:${visit}`, events: upcomingEvents, store: `calendar-imports:${userId}:${activeTeamId}`, disabled: busy || courtBusy || mediaBusy || scheduleHere !== "ok",
               onRefresh: async () => {
                 const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
                 try {
@@ -3306,7 +3423,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                 } catch (e) { return null; }
               },
               onAdd: async (rows) => {
-                if(courtBusy)return "Finish the court change before adding events.";
+                if(courtBusy||mediaBusy)return "Finish the current game update before adding events.";
                 setBusy(true);
                 const saved = await saveEvents(rows.map((r) => ({ team_id: activeTeamId, title: r.title, event_type: r.event_type, start_time: r.start_time, location: r.location, created_by: userId })));
                 setBusy(false);
@@ -3344,7 +3461,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                 , React.createElement('label', { className: "field-label",}, "Location (optional)" )
                 , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
               )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||eventWriting||courtBusy||scheduleHere==="loading"||scheduleHere==="denied", onClick: createEvent,}, eventWriting ? "Creating…" : "Create Event")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||eventWriting||courtBusy||mediaBusy||scheduleHere==="loading"||scheduleHere==="denied", onClick: createEvent,}, eventWriting ? "Creating…" : "Create Event")
             )
           )
 
@@ -3356,6 +3473,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
             )
           )
           , scheduleHere==="ok"&&upcomingEvents.some(e=>e.event_type==="game")&&!courtFresh&&React.createElement('div',{className:"lock-note",role:"status"},"Court details couldn't be verified. ",React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:loadEvents},"Refresh Court Details"))
+          , courtFresh&&upcomingEvents.some(e=>e.event_type==="game")&&!mediaFresh&&React.createElement('div',{className:"lock-note",role:"status"},"Watch links couldn't be verified. ",React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:loadEvents},"Refresh Watch Links"))
           , scheduleHere === "ok" && upcomingEvents.length === 0 && React.createElement('div', { className: "lock-note", style: { marginTop: 10 },}, "No upcoming events.")
 
           , React.createElement('div', { className: "event-list",}
@@ -3382,7 +3500,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                     if(ev.event_type!=="game")return null;
                     return React.createElement('div',{className:"court-detail",style:{marginTop:8}},
                       ce?.court_note&&React.createElement('div',{className:"lock-note",style:{overflowWrap:"anywhere"}},"Court update: ",ce.court_note),
-                      activeTeam?.role==="coach"&&courtFresh&&ce&&!d&&React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:courtBusy||eventWriting||busy,onClick:()=>courtChange.open(ev.id)},"Change Court"),
+                      activeTeam?.role==="coach"&&courtFresh&&ce&&!d&&React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:courtBusy||mediaBusy||eventWriting||busy,onClick:()=>courtChange.open(ev.id)},"Change Court"),
                       d&&courtFresh&&React.createElement('div',{className:"new-group-form",style:{marginTop:8}},
                         React.createElement('label',{className:"field-label"},"New court",React.createElement('input',{className:"text-input",value:d.court,maxLength:50,disabled:courtChange.pending(ev.id)||["applied","rejected","stale"].includes(d.state),onChange:e=>courtChange.set(ev.id,"court",e.target.value)})),
                         React.createElement('label',{className:"field-label"},"Team-only note (optional)",React.createElement('textarea',{className:"text-input",value:d.note,maxLength:240,disabled:courtChange.pending(ev.id)||["applied","rejected","stale"].includes(d.state),onChange:e=>courtChange.set(ev.id,"note",e.target.value)})),
@@ -3397,12 +3515,32 @@ function GroupsHub({ session, onSignOut, initialView }) {
                       )
                     );
                   })()
+                  , (()=>{const me=mediaFresh?mediaRead.rows.find(x=>x.id===ev.id):null;if(!me||ev.event_type!=="game")return null;return React.createElement(React.Fragment,null
+                  , ev.event_type==="game" && mediaFresh && mediaFields.some(field=>safeGameMediaURL(me[field])) && React.createElement('div',{className:"schedule-media-actions"},mediaFields.map(field=>safeGameMediaURL(me[field])&&React.createElement('a',{key:field,className:"small-btn",href:me[field],target:"_blank",rel:"noopener noreferrer",referrerPolicy:"no-referrer"},mediaLabel(field))))
+                  , mediaFresh && activeTeam?.role==="coach" && ev.event_type==="game" && me.court_revision && !courtChange.record(ev.id) && !mediaChange.record(ev.id) && React.createElement('div',{className:"schedule-media-actions schedule-media-edit"},mediaFields.map(field=>React.createElement('button',{key:field,className:"small-btn",disabled:!mediaFresh||eventWriting||busy||courtBusy||mediaBusy,onClick:()=>mediaChange.open(ev.id,field)},"Edit "+mediaLabel(field))))
+                  , mediaFresh && activeTeam?.role==="coach" && mediaChange.record(ev.id) && (()=>{const d=mediaChange.record(ev.id),label=mediaLabel(d.field),locked=!mediaFresh||mediaChange.pending(ev.id)||eventWriting||busy||courtBusy;
+                    return React.createElement('div',{className:"new-group-form"}
+                      , React.createElement('div',{className:"field-label"},label," · ",activeTeam.team.name)
+                      , React.createElement('label',{className:"field-label"},label+" URL",React.createElement('input',{className:"text-input",type:"url",value:d.value,maxLength:2048,disabled:locked||!["edit","review"].includes(d.state),onChange:e=>mediaChange.set(ev.id,e.target.value)}))
+                      , ["edit","review"].includes(d.state)&&d.value&&!safeGameMediaURL(d.value)&&React.createElement('div',{className:"lock-note"},"Enter a valid HTTPS link.")
+                      , ["edit","review"].includes(d.state)&&React.createElement('button',{className:"small-btn",disabled:locked||!safeGameMediaURL(d.value)||d.value===d.event[d.field],onClick:()=>mediaChange.review(ev.id)},"Review link")
+                      , ["edit","review"].includes(d.state)&&d.event[d.field]!==null&&React.createElement('button',{className:"small-btn",disabled:locked,onClick:()=>mediaChange.review(ev.id,true)},"Review removal")
+                      , d.review&&d.state==="review"&&React.createElement('div',{className:"card"}
+                        , React.createElement('div',{className:"lock-note"},label,": ",d.review.value===null?"Remove existing link":"Replace with the link above")
+                        , React.createElement('button',{className:"generate-btn",disabled:locked,onClick:()=>mediaChange.confirm(ev.id)},"Post link change")
+                      )
+                      , d.notice&&React.createElement('div',{className:"lock-note",role:"status"},d.notice)
+                      , d.state==="unknown"&&React.createElement('button',{className:"small-btn",disabled:!mediaFresh,onClick:()=>mediaChange.check(ev.id)},"Check link change")
+                      , !mediaChange.pending(ev.id)&&React.createElement('button',{className:"small-btn",onClick:()=>mediaChange.cancel(ev.id)},"Close link editor")
+                    );})()
+
+                  );})()
                   , (saving.saving || saving.note) && React.createElement('div', { className: saving.note ? "error-text" : "lock-note", role: "status", style: { marginTop: 6 },}, saving.note || "Saving…")
                   , deletingEventId === ev.id && (
                     React.createElement('div', { style: { marginTop: 10 },}
                       , React.createElement('div', { className: "lock-note", style: { marginBottom: 8, overflowWrap: "anywhere" },}, `Delete "${ev.title}"? Everyone's answers for it go too. This can't be undone.`)
                       , React.createElement('div', { style: { display: "flex", gap: 8 },}
-                        , React.createElement('button', { className: "small-btn danger", style: { minHeight: 44 }, disabled: busy||courtBusy, onClick: () => deleteEvent(ev.id),}, busy ? "Deleting…" : "Yes, Delete")
+                        , React.createElement('button', { className: "small-btn danger", style: { minHeight: 44 }, disabled: busy||courtBusy||mediaBusy, onClick: () => deleteEvent(ev.id),}, busy ? "Deleting…" : "Yes, Delete")
                         , React.createElement('button', { className: "small-btn", style: { minHeight: 44 }, disabled: busy, onClick: () => setDeletingEventId(null),}, "Keep")
                       )
                       , deleteNote && React.createElement('div', { className: "error-text", role: "alert",}, deleteNote)
@@ -8758,6 +8896,9 @@ if (status !== "pending") {
         .quick-add-day-picker { width: 100%; margin-top: 10px; padding-top: 10px; border-top: 1px solid rgba(217,174,63,0.15); }
         .lib-actions { display: flex; gap: 6px; }
         .small-btn { background: rgba(0,0,0,0.25); border: 1px solid rgba(217,174,63,0.25); color: #B9B0A2; padding: 7px 12px; border-radius: 14px; font-size: 11px; cursor: pointer; font-family: 'Space Mono', monospace; transition: border-color 0.15s ease, color 0.15s ease, transform 0.12s ease; }
+        .schedule-media-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+        .schedule-media-actions > .small-btn { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; min-height: 44px; flex: 1 1 94px; white-space: nowrap; text-decoration: none; min-width: 0; }
+        .schedule-media-actions.schedule-media-edit > .small-btn { flex-basis: 125px; }
         .small-btn:active { transform: scale(0.95); }
         .small-btn:hover { border-color: var(--accent); color: var(--accent); }
         .small-btn.add { border-color: var(--accent-soft); color: var(--accent-soft); }
