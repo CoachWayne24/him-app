@@ -2328,6 +2328,40 @@ function RecentReplayPanel({teamId,userId,role,visit,ready,scheduleStatus,canAct
  );
 }
 
+// Family-only game-day pass; existing actor/schedule/RSVP/link authority stays with GroupsHub.
+function FamilyGamePass({event,team,rsvp,saving,confirmed,confirmedAt,court,media,onRsvp}){
+ if(!event)return null;
+ const date=new Date(event.start_time),valid=Number.isFinite(date.getTime());
+ const localDate=valid?date.toLocaleDateString([],{weekday:"short",month:"short",day:"numeric"}):"Date unavailable";
+ const localTime=valid?date.toLocaleTimeString([],{hour:"numeric",minute:"2-digit"}):"Time unavailable";
+ let zone="Local time";try{const part=new Intl.DateTimeFormat(undefined,{timeZoneName:"short"}).formatToParts(date).find(p=>p.type==="timeZoneName");if(part)zone=part.value;}catch(e){}
+ const links=media?["watch_url","film_url"].filter(k=>safeGameMediaURL(media[k])):[];
+ if(valid&&date.getTime()<=Date.now()&&links.includes("film_url"))links.sort((a,b)=>Number(b==="film_url")-Number(a==="film_url"));
+ const linkProvider=x=>{try{const h=new URL(x).hostname.toLowerCase();return h==="gc.com"||h.endsWith(".gc.com")||h==="gamechanger.com"||h.endsWith(".gamechanger.com")?"Opens GameChanger":"Opens video link";}catch(e){return "Opens video link";}};
+ const own=rsvp?.mine==="yes"?"Going":rsvp?.mine==="no"?"Not going":confirmed?"Not answered":"Not verified";
+ return React.createElement('section',{className:"family-game-pass",role:"region","aria-label":"Game Day"},
+  React.createElement('div',{className:"fgp-team"},team||"Your team",React.createElement('span',null,confirmed?"GAME DAY":"LAST CONFIRMED")),
+  React.createElement('div',{className:"fgp-ticket"},
+   React.createElement('div',{className:"fgp-kicker"},valid&&date.getTime()>Date.now()?"NEXT GAME":"GAME DAY",valid&&date.getTime()<=Date.now()?React.createElement('span',null,"SCHEDULED TIPOFF"):null),
+   React.createElement('h2',{className:"fgp-title"},event.title),
+   React.createElement('div',{className:"fgp-facts"},
+    React.createElement('div',null,React.createElement('div',{className:"fgp-label"},localDate),React.createElement('div',{className:"fgp-value"},localTime),React.createElement('div',{className:"fgp-zone"},zone)),
+    React.createElement('div',null,React.createElement('div',{className:"fgp-label"},"COURT / LOCATION"),React.createElement('div',{className:"fgp-value fgp-loc"},event.location||"Not set"))
+   )
+  ),
+  !confirmed&&React.createElement('div',{className:"fgp-update",role:"status"},React.createElement('div',{className:"fgp-label"},"LAST CONFIRMED VIEW"),confirmedAt?new Date(confirmedAt).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})+" · Refresh before replying.":"Refresh before replying."),
+  confirmed&&court?.court_note&&React.createElement('div',{className:"fgp-update"},React.createElement('div',{className:"fgp-label"},"COACH UPDATE"),court.court_note),
+  links.map((field,i)=>React.createElement('a',{key:field,className:"fgp-link"+(i===0?" primary":""),href:media[field],target:"_blank",rel:"noopener noreferrer",referrerPolicy:"no-referrer","aria-label":mediaLabel(field),"aria-describedby":"fgp-provider-"+field},React.createElement('strong',null,mediaLabel(field)),React.createElement('span',{id:"fgp-provider-"+field},linkProvider(media[field])))),
+  React.createElement('div',{className:"fgp-rsvp"},React.createElement('div',{className:"fgp-label"},"YOUR RSVP"),
+   React.createElement('div',{className:"fgp-own"+(rsvp?.mine==="yes"?" going":"")},own),
+   React.createElement('div',{className:"event-rsvp-row"},
+    ["yes","no"].map(response=>React.createElement('button',{key:response,className:"rsvp-btn "+response+(rsvp?.mine===response?" active":""),disabled:!confirmed||!!saving?.saving,onClick:()=>onRsvp(response)},response==="yes"?"Yes (":"No (",rsvp?.[response]??"–",")"))
+   ),
+   (saving?.saving||saving?.note)&&React.createElement('div',{className:"lock-note",role:"status"},saving.note||"Saving…")
+  )
+ );
+}
+
 function GroupsHub({ session, onSignOut, initialView }) {
   const [groupsView, setGroupsView] = useState(initialView === "parentview" ? "parentview" : "profile"); // "profile" | "chats" | "parentview"
   const [showParentView, setShowParentView] = useState(false);
@@ -2761,6 +2795,9 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const mediaChange=useNativeMediaChange(sb,userId,activeTeamId,activeTeam?.role,{status:mediaRead.visit===visit&&mediaRead.status==="denied"?"denied":scheduleHere,
     events:mediaFresh?mediaRead.rows:[],canRead:canReadMedia,canAct:()=>canReadMedia()&&!courtBusy&&!eventWriting&&eventWriter.current===null&&!busy,loadEvents:()=>latestLoadEvents.current()});
   const mediaBusy=upcomingEvents.some(e=>mediaChange.record(e.id)&&!["applied","rejected","stale"].includes(mediaChange.record(e.id).state));
+  const familyGames=upcomingEvents.filter(e=>e.event_type==="game");
+  const familyNextGame=activeTeam?.role&&activeTeam.role!=="coach"?(familyGames.find(e=>Date.parse(e.start_time)>=Date.now())||familyGames[familyGames.length-1]||null):null;
+  const familyPassEvent=familyNextGame;
   const [urgentBanner, setUrgentBanner] = useState(null);
   const loadUrgentBanner = useCallback(async () => {
     if (!activeTeamId || myGroupIds.size === 0) { setUrgentBanner(null); return; }
@@ -3415,7 +3452,11 @@ function GroupsHub({ session, onSignOut, initialView }) {
         )
       )
 
-      , (() => {
+      , familyPassEvent&&React.createElement(FamilyGamePass,{event:familyPassEvent,team:activeTeam?.team?.name,
+          rsvp:rsvpMap[familyPassEvent.id],saving:rsvpSave[`${userId}:${familyPassEvent.id}`],confirmed:scheduleHere==="ok"&&canActSchedule(),
+          confirmedAt:scheduleRead.confirmedAt,court:courtFresh?courtRead.rows.find(x=>x.id===familyPassEvent.id):null,
+          media:mediaFresh?mediaRead.rows.find(x=>x.id===familyPassEvent.id):null,onRsvp:r=>setRsvp(familyPassEvent.id,r)})
+      , !familyPassEvent&&(() => {
         let hook, sub;
         if (teams.length === 0) { hook = "Nothing To See Yet"; sub = "Join or create a team to start talking with your coach and team."; }
         else if (unseenDmCount > 0) { hook = "You Have Unread Messages"; sub = `${unseenDmCount} direct message${unseenDmCount === 1 ? "" : "s"} waiting for you.`; }
@@ -3631,10 +3672,10 @@ function GroupsHub({ session, onSignOut, initialView }) {
           )
           , scheduleHere==="ok"&&upcomingEvents.some(e=>e.event_type==="game")&&!courtFresh&&React.createElement('div',{className:"lock-note",role:"status"},"Court details couldn't be verified. ",React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:loadEvents},"Refresh Court Details"))
           , courtFresh&&upcomingEvents.some(e=>e.event_type==="game")&&!mediaFresh&&React.createElement('div',{className:"lock-note",role:"status"},"Watch links couldn't be verified. ",React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:loadEvents},"Refresh Watch Links"))
-          , scheduleHere === "ok" && upcomingEvents.length === 0 && React.createElement('div', { className: "lock-note", style: { marginTop: 10 },}, "No upcoming events.")
+          , scheduleHere === "ok" && upcomingEvents.filter(ev=>ev.id!==familyPassEvent?.id).length === 0 && React.createElement('div', { className: "lock-note", style: { marginTop: 10 },}, familyPassEvent?"No other upcoming events.":"No upcoming events.")
 
           , React.createElement('div', { className: "event-list",}
-            , upcomingEvents.map((ev) => {
+            , upcomingEvents.filter(ev=>ev.id!==familyPassEvent?.id).map((ev) => {
               const rsvp = rsvpMap[ev.id] || { yes: null, no: null, mine: null };
               const saving = rsvpSave[`${userId}:${ev.id}`] || {};
               return (
@@ -9789,6 +9830,29 @@ if (status !== "pending") {
         .pill.event-type-game { background: #4A2E1A; color: #FFB627; }
         .pill.event-type-other { background: #2E2E2E; color: #C7CDD2; }
         .event-list { display: flex; flex-direction: column; gap: 10px; margin-top: 12px; }
+        .family-game-pass { margin: 8px 0 18px; color:#F5F0E7; font-family:'Inter',sans-serif; }
+        .fgp-team { display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:14px;font-weight:700;color:#D5CFC4;margin-bottom:12px;overflow-wrap:anywhere; }
+        .fgp-team span { flex-shrink:0;font-family:'Space Mono',monospace;font-size:10px;letter-spacing:1px;color:#E9C665; }
+        .fgp-ticket { position:relative;overflow:hidden;background:linear-gradient(135deg,#F3D77D 0%,#E1B84D 65%,#B99640 100%);border-radius:16px;padding:18px 16px;color:#18130A; }
+        .fgp-ticket::after { content:"";position:absolute;inset:0;pointer-events:none;background:linear-gradient(90deg,transparent 52%,rgba(75,52,12,.19) 52.4%,transparent 53%),radial-gradient(circle at 85% 10%,transparent 0 35%,rgba(75,52,12,.17) 35.5% 36.2%,transparent 37%); }
+        .fgp-ticket>* { position:relative;z-index:1; }
+        .fgp-kicker,.fgp-label { font-family:'Space Mono',monospace;font-size:10px;font-weight:700;letter-spacing:1px;text-transform:uppercase; }
+        .fgp-kicker { display:flex;gap:5px;justify-content:space-between;align-items:center; }
+        .fgp-kicker span { font-size:9px;padding:5px 7px;border-radius:7px;background:#251D0D;color:#FFE39A; }
+        .fgp-title { font-family:'Anton',sans-serif;font-size:clamp(29px,9vw,42px);font-weight:400;text-transform:uppercase;line-height:1.08;letter-spacing:.2px;margin:14px 0 16px;overflow-wrap:anywhere; }
+        .fgp-facts { display:grid;grid-template-columns:1fr 1fr;gap:10px;border-top:1px solid rgba(50,35,10,.35);padding-top:12px; }
+        .fgp-facts>div+div { border-left:1px solid rgba(50,35,10,.3);padding-left:12px;min-width:0; }
+        .fgp-value { font-family:'Inter',sans-serif;font-size:clamp(23px,7vw,31px);font-weight:800;letter-spacing:-.7px;line-height:1.16;margin-top:4px;overflow-wrap:anywhere; }
+        .fgp-loc { font-size:clamp(21px,6vw,29px); } .fgp-zone { font-size:11px;line-height:1.4;margin-top:4px; }
+        .fgp-update,.fgp-rsvp { background:#201F1B;border:1px solid #423D2E;border-radius:13px;padding:14px;margin-top:10px;overflow-wrap:anywhere; }
+        .fgp-update { border-left:4px solid #E9C665;font-size:14px;line-height:1.5;white-space:pre-wrap; }
+        .fgp-update .fgp-label,.fgp-rsvp .fgp-label { color:#E9C665;margin-bottom:5px; }
+        .fgp-link { display:flex;justify-content:space-between;align-items:center;gap:10px;min-height:48px;box-sizing:border-box;border:1px solid #CEAC57;border-radius:12px;margin-top:10px;padding:10px 14px;color:#F5E1A4;text-decoration:none;background:#201F1B; }
+        .fgp-link.primary { background:#F0DDA5;color:#1B160D; }
+        .fgp-link strong { font-size:17px;font-weight:800; } .fgp-link span { font-size:11px;font-weight:600;text-align:right; }
+        .fgp-own { font-size:20px;font-weight:800; }.fgp-own.going { color:#BCE6AF; }
+        .family-game-pass .rsvp-btn { min-height:44px;font-family:'Inter',sans-serif;font-size:13px; }
+        .family-game-pass .rsvp-btn:disabled { opacity:.65;cursor:not-allowed; }
         .event-row { background: #14110D; border: 1px solid #211D17; border-radius: 8px; padding: 10px 12px; }
         .event-row-top { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
         .event-title { font-size: 13px; font-weight: 600; }
