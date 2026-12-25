@@ -3569,7 +3569,7 @@ function OnboardingFlow({ session, myTeams, coachCheckDone, onComplete }) {
         , step === "coach-join-info" && (
           React.createElement(React.Fragment, null
             , React.createElement('div', { className: "onboarding-title",}, "Joining an Existing Team"   )
-            , React.createElement('div', { className: "onboarding-sub",}, "Ask that team's head coach to add you under Coach → Team Coaches, using the same email you signed up with. You'll see the team here as soon as they do. In the meantime, you've got full access to the Drill Library, Starter Workouts, and the other coaching tools that don't need a team yet — a good way to get familiar with HIM. before your first practice with them."                                                    )
+            , React.createElement('div', { className: "onboarding-sub",}, "Joining another coach's team as a coach is paused for now, so there's nothing you need to do yet. In the meantime, you've got full access to the Drill Library, Starter Workouts, and the other coaching tools that don't need a team yet — a good way to get familiar with HIM. before your first practice with them."                                                    )
             , React.createElement('button', { className: "generate-btn", disabled: saving, onClick: () => finish(),}, saving ? "Finishing…" : "Got It, Continue")
           )
         )
@@ -6476,6 +6476,8 @@ function App() {
   const tileGrad = (i) => `linear-gradient(160deg, ${tilePalette[i % tilePalette.length]}, ${tilePalette[(i + 1) % tilePalette.length]})`;
   const [activeLeaderboardTeamId, setActiveLeaderboardTeamId] = useState(null);
 
+  // Paused for this release (Wayne, Dec 24). Nothing here calls the server while this is false.
+  const TEAM_COACHES_LIVE = false;
   const [showTeamCoaches, setShowTeamCoaches] = useState(false);
   const [teamCoaches, setTeamCoaches] = useState([]);
   const [teamCoachesLoading, setTeamCoachesLoading] = useState(false);
@@ -6483,7 +6485,7 @@ function App() {
   const [grantingCoach, setGrantingCoach] = useState(false);
   const [grantCoachError, setGrantCoachError] = useState("");
   useEffect(() => {
-    if (!showTeamCoaches || !supabaseReady || !gSession) return;
+    if (!TEAM_COACHES_LIVE || !showTeamCoaches || !supabaseReady || !gSession) return;
     const coachTeams = myTeams.filter((t) => t.role === "coach");
     if (coachTeams.length === 0) return;
     const activeId = coachTeams.some((t) => t.id === activeCoachTeamId) ? activeCoachTeamId : coachTeams[0].id;
@@ -6497,6 +6499,7 @@ function App() {
     })();
   }, [showTeamCoaches, activeCoachTeamId, myTeams, gSession]);
   const grantCoachAccess = async (teamId) => {
+    if (!TEAM_COACHES_LIVE) return;
     if (!newCoachEmail.trim()) { setGrantCoachError("Enter an email first."); return; }
     setGrantCoachError(""); setGrantingCoach(true);
     try {
@@ -6511,6 +6514,7 @@ function App() {
     setGrantingCoach(false);
   };
   const revokeCoachAccess = async (teamId, userId) => {
+    if (!TEAM_COACHES_LIVE) return;
     try {
       await sb.rpc("revoke_coach_role", { _team_id: teamId, _target_user_id: userId });
       const { data } = await sb.rpc("get_team_coaches", { _team_id: teamId });
@@ -9675,7 +9679,7 @@ if (status !== "pending") {
                         React.createElement('div', { className: "lock-note", style: { marginTop: 8, marginBottom: 8, maxWidth: 320, marginLeft: "auto", marginRight: "auto" },}, "This is your team's name, shared with every coach on Coach HQ. Renaming isn't available yet."  )
                       )
                       , coachTeams.length === 0 && (
-                        React.createElement('div', { className: "lock-note", style: { marginBottom: 12, maxWidth: 340, marginLeft: "auto", marginRight: "auto" },}, "You're not attached to a team yet, so Coach HQ is quiet for now. Create a team below, or ask a head coach to add you under Team Coaches — either way, you can start any time."                                     )
+                        React.createElement('div', { className: "lock-note", style: { marginBottom: 12, maxWidth: 340, marginLeft: "auto", marginRight: "auto" },}, "You're not attached to a team yet, so Coach HQ is quiet for now. Create a team below any time. Joining another coach's team as a coach is paused for now."                                     )
                       )
                       , React.createElement('div', { style: { textAlign: "center", marginBottom: coachTeams.length > 0 ? 18 : 4 },}
                         , React.createElement('button', { className: "add-player-top-btn", onClick: () => setShowAddTeam((s) => !s),}, showAddTeam ? "Cancel" : "+ Add Team")
@@ -9928,7 +9932,7 @@ if (status !== "pending") {
           , React.createElement('button', { className: "back-to-profile-btn", onClick: () => setTab(""),}, "← Back to Coach HQ"    )
           , React.createElement('div', { className: "field-label coach-section-label", style: { marginTop: 14 },}, "Team Coaches"   )
           , React.createElement('div', { className: "card team-colors-card" ,}
-            , (() => {
+            , !TEAM_COACHES_LIVE ? React.createElement('div', { className: "lock-note", role: "status",}, "Adding and removing other coaches is paused for now. Your own team access hasn't changed.") : (() => {
                 const coachTeams = myTeams.filter((t) => t.role === "coach");
                 if (coachTeams.length === 0) {
                   return React.createElement('div', { className: "lock-note",}, "Create or join a team as Coach under Groups first."         );
