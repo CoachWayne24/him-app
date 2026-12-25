@@ -2213,6 +2213,26 @@ function decodeMediaDetails(r,rows,team,user,role){
  return {status:"ok",rows:rows.map(e=>map.has(e.id)?{...e,...map.get(e.id)}:e)};
 }
 
+// Read-only authority check. Explicit loss clears the snapshot; transport uncertainty only holds it.
+async function confirmScheduleActor(team,user,role){
+ try{
+  const m=await sb.from("team_members").select("team_id, user_id, role",{count:"exact"}).eq("team_id",team).eq("user_id",user);
+  if(courtDenied(m))return "denied";
+  if(m?.error||!Array.isArray(m.data)||m.count!==m.data.length)return "unknown";
+  if(m.data.length!==1||m.data[0].team_id!==team||m.data[0].user_id!==user||m.data[0].role!==role)return "denied";
+  const who=await sb.auth.getUser();
+  if(courtDenied(who)||[401,403].includes(who?.error?.status))return "denied";
+  if(who?.error||!who?.data)return "unknown";
+  return who.data.user?.id===user?"ok":"denied";
+ }catch(e){return "unknown";}
+}
+
+function connectOptionalRealtime(makeChannel){
+ let channel=null;
+ try{channel=makeChannel();channel.subscribe();return channel;}
+ catch(e){if(channel){try{Promise.resolve(sb.removeChannel(channel)).catch(()=>{});}catch(e){}}return null;}
+}
+function disconnectOptionalRealtime(channel){if(channel){try{Promise.resolve(sb.removeChannel(channel)).catch(()=>{});}catch(e){}}}
 function GroupsHub({ session, onSignOut, initialView }) {
   const [groupsView, setGroupsView] = useState(initialView === "parentview" ? "parentview" : "profile"); // "profile" | "chats" | "parentview"
   const [showParentView, setShowParentView] = useState(false);
@@ -2281,6 +2301,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const [events, setEvents] = useState([]);
   const [scheduleRead, setScheduleRead] = useState({ scope: null, status: "loading" }); // "loading" | "ok" | "partial" | "error" | "denied"
   const scheduleShown = useRef(0); // the visit the events on screen belong to
+  const scheduleVerified=useRef(null),lastConfirmedSchedule=useRef(null),scheduleDeleteOp=useRef(null);
   const scheduleTurn = useRef(0); // only the newest read may show its result
   const [courtRead,setCourtRead]=useState({visit:null,turn:null,status:"loading",rows:[]});
   const courtVerified=useRef(null);
@@ -2343,7 +2364,10 @@ function GroupsHub({ session, onSignOut, initialView }) {
   // Everything on screen belongs to one account, team and role. If any of them changes, start over.
   const scheduleScope = activeTeam ? JSON.stringify([userId, activeTeamId, activeTeam.role]) : null;
   const scheduleVisit = useRef({ scope: null, n: 0 }); // a new number every time any of them changes, even A to B to A
-  if (scheduleVisit.current.scope !== scheduleScope) scheduleVisit.current = { scope: scheduleScope, n: scheduleVisit.current.n + 1 };
+  if (scheduleVisit.current.scope !== scheduleScope) {
+    scheduleVisit.current = { scope: scheduleScope, n: scheduleVisit.current.n + 1 };
+    scheduleVerified.current=null;lastConfirmedSchedule.current=null;
+  }
   const visit = scheduleVisit.current.n;
   const [eventFormVisit,setEventFormVisit]=useState(visit);
   const [eventWriting,setEventWriting]=useState(false);
@@ -2357,13 +2381,14 @@ function GroupsHub({ session, onSignOut, initialView }) {
     setBulkEventsText("");setBulkEventsErrors([]);
     setEventWriting(false);
     eventWriter.current=null;
+    if(scheduleDeleteOp.current){scheduleDeleteOp.current=null;setBusy(false);}
   },[visit]);
   const currentEventForm=eventFormVisit===visit&&activeTeam?.role==="coach";
-  useEffect(() => () => { scheduleVisit.current = { scope: null, n: scheduleVisit.current.n + 1 }; }, []);
+  useEffect(() => () => { scheduleVisit.current = { scope: null, n: scheduleVisit.current.n + 1 };scheduleVerified.current=null;lastConfirmedSchedule.current=null; }, []);
   const loadEvents = useCallback(async () => {
     if (visit !== scheduleVisit.current.n) return; // an old copy of this function, from an earlier visit
     const turn = ++scheduleTurn.current;
-    courtVerified.current=null;mediaVerified.current=null;
+    courtVerified.current=null;mediaVerified.current=null;scheduleVerified.current=null;
     setCourtRead({visit,turn,status:"loading",rows:[]});setMediaRead({visit,turn,status:"loading",rows:[]});
     const teamId = activeTeamId, scope = scheduleScope;
     if (scheduleShown.current !== visit) {
@@ -2373,6 +2398,16 @@ function GroupsHub({ session, onSignOut, initialView }) {
       setScheduleRead({ scope, visit, status: "loading" });
     }
     if (!scope) { setEvents([]); setRsvpMap({}); setScheduleRead({ scope: null, visit, status: "loading" }); return; }
+    const still=()=>visit===scheduleVisit.current.n&&scope===scheduleVisit.current.scope&&turn===scheduleTurn.current;
+    const prior=lastConfirmedSchedule.current?.visit===visit&&lastConfirmedSchedule.current?.scope===scope?lastConfirmedSchedule.current:null;
+    const deny=()=>{if(!still())return;scheduleVerified.current=null;lastConfirmedSchedule.current=null;courtVerified.current=null;mediaVerified.current=null;setEvents([]);setRsvpMap({});setDeletingEventId(null);setScheduleRead({scope,visit,status:"denied"});setCourtRead({visit,turn,status:"denied",rows:[]});setMediaRead({visit,turn,status:"denied",rows:[]});};
+    const hold=()=>{if(!still())return;if(prior){setEvents(prior.rows);setRsvpMap(prior.map);}else{setEvents([]);setRsvpMap({});}setScheduleRead({scope,visit,status:"error",confirmedAt:prior?.at??null});};
+    if(prior){setEvents(prior.rows);setRsvpMap(prior.map);setScheduleRead({scope,visit,status:"refreshing",confirmedAt:prior.at});}
+    else{setEvents([]);setRsvpMap({});setScheduleRead({scope,visit,status:"loading"});}
+    const authority=await confirmScheduleActor(teamId,userId,activeTeam.role);
+    if(!still())return;
+    if(authority==="denied"){deny();return;}
+    if(authority!=="ok"){hold();return;}
     const refused = (r) => r.status === 401 || r.status === 403 || (!!r.error && ["42501", "PGRST301", "PGRST302"].includes(r.error.code));
     // The server can cut a long list short without an error, so compare with its own count.
     const complete = (r) => !r.error && Array.isArray(r.data) && r.count === r.data.length;
@@ -2381,9 +2416,10 @@ function GroupsHub({ session, onSignOut, initialView }) {
       // Only events still shown (from 3 hours ago), so old seasons don't fill the server's row limit.
       const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
       const ev = await sb.from("team_events").select("id,team_id,title,event_type,start_time,location", { count: "exact" }).eq("team_id", teamId).gte("start_time", since).order("start_time");
-      if (turn !== scheduleTurn.current) return;
+      if (!still()) return;
       if (refused(ev)) status = "denied";
-      else if (complete(ev) && ev.data.every((e) => e.team_id === teamId)) {
+      else if(Array.isArray(ev?.data)&&ev.data.some(e=>e?.team_id!==teamId))status="denied";
+      else if (complete(ev) && new Set(ev.data.map(e=>e.id)).size===ev.data.length && ev.data.every(e=>e&&typeof e.id==="string"&&e.id&&e.team_id===teamId&&typeof e.title==="string"&&["practice","game","other"].includes(e.event_type)&&typeof e.start_time==="string"&&Number.isFinite(Date.parse(e.start_time))&&(e.location===null||typeof e.location==="string"))) {
         evRows = ev.data.map(e=>({id:e.id,team_id:e.team_id,title:e.title,event_type:e.event_type,start_time:e.start_time,location:e.location}));
         status = "ok";
         const ids = evRows.map((e) => e.id);
@@ -2393,9 +2429,10 @@ function GroupsHub({ session, onSignOut, initialView }) {
           sb.from("event_rsvps").select("event_id, user_id, response", { count: "exact" }).eq("user_id", userId).in("event_id", ids),
           readRsvpTotals(teamId, ids),
         ]) : [{ data: [], count: 0 }, null];
-        if (turn !== scheduleTurn.current) return;
+        if (!still()) return;
         if (refused(mine)) status = "denied";
-        else if (!complete(mine) || !mine.data.every((r) => r.user_id === userId)) status = "partial";
+        else if(Array.isArray(mine?.data)&&mine.data.some(r=>r?.user_id!==userId))status="denied";
+        else if (!complete(mine) || new Set(mine.data.map(r=>r.event_id)).size!==mine.data.length || !mine.data.every(r=>ids.includes(r.event_id)&&["yes","no"].includes(r.response))) status = "partial";
         else {
           mine.data.forEach((r) => { if (map[r.event_id]) map[r.event_id].mine = r.response; });
           // Totals that don't even include your own answer can't be right, so show none.
@@ -2404,10 +2441,18 @@ function GroupsHub({ session, onSignOut, initialView }) {
         }
       }
     } catch (e) { status = evRows ? "partial" : "error"; }
-    if (turn !== scheduleTurn.current) return;
-    if (status === "denied") { setEvents([]); setRsvpMap({}); }
-    else if (evRows) { setEvents(evRows); setRsvpMap(map); }
-    setScheduleRead({ scope, visit, status });
+    if (!still()) return;
+    if(status==="denied"){deny();return;}
+    if(status==="error"){hold();return;}
+    const authorityAfter=await confirmScheduleActor(teamId,userId,activeTeam.role);
+    if(!still())return;
+    if(authorityAfter==="denied"){deny();return;}
+    if(authorityAfter!=="ok"){hold();return;}
+    if(status==="partial"&&prior){hold();return;}
+    if(evRows){setEvents(evRows);setRsvpMap(map);}
+    const at=Date.now();
+    if(status==="ok"){scheduleVerified.current={scope,visit,turn};lastConfirmedSchedule.current={scope,visit,rows:evRows,map,at};}
+    setScheduleRead({scope,visit,status,confirmedAt:status==="ok"?at:null});
     // The companion detail read is independent of RSVP and cannot expose unverified notes.
     if(status!=="ok"||visit!==scheduleVisit.current.n||turn!==scheduleTurn.current){setCourtRead({visit,turn,status:"held",rows:[]});return;}
     const games=evRows.filter(e=>e.event_type==="game");
@@ -2418,7 +2463,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
     let who=null;try{who=await sb.auth.getUser();}catch(e){}
     if(visit!==scheduleVisit.current.n||turn!==scheduleTurn.current)return;
     if(decoded.status==="denied"||(who?.data?.user&&who.data.user.id!==userId)){
-      setEvents([]);setRsvpMap({});setScheduleRead({scope,visit,status:"denied"});setCourtRead({visit,turn,status:"denied",rows:[]});return;
+      deny();return;
     }
     if(decoded.status!=="ok"||who?.error||who?.data?.user?.id!==userId){setCourtRead({visit,turn,status:"held",rows:[]});return;}
     courtVerified.current={visit,turn,rows:decoded.rows};setCourtRead({visit,turn,status:"ok",rows:decoded.rows});
@@ -2428,7 +2473,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
     let mediaWho=null;try{mediaWho=await sb.auth.getUser();}catch(e){}
     if(visit!==scheduleVisit.current.n||turn!==scheduleTurn.current)return;
     if(media.status==="denied"||(mediaWho?.data?.user&&mediaWho.data.user.id!==userId)){
-      courtVerified.current=null;setEvents([]);setRsvpMap({});setScheduleRead({scope,visit,status:"denied"});setCourtRead({visit,turn,status:"denied",rows:[]});setMediaRead({visit,turn,status:"denied",rows:[]});return;
+      deny();return;
     }
     if(media.status!=="ok"||mediaWho?.error||mediaWho?.data?.user?.id!==userId){setMediaRead({visit,turn,status:"held",rows:[]});return;}
     mediaVerified.current={visit,turn,rows:media.rows};setMediaRead({visit,turn,status:"ok",rows:media.rows});
@@ -2436,22 +2481,27 @@ function GroupsHub({ session, onSignOut, initialView }) {
   // Saves finish later, maybe after a switch. They always refresh whatever is on screen by then.
   const latestLoadEvents = useRef(loadEvents);
   latestLoadEvents.current = loadEvents;
-  // Also look again when the page comes back into view.
+  // Reconnect and return to view trigger read-only verification, never resend mutations.
   useEffect(() => {
     const again = () => { if (document.visibilityState === "visible") loadEvents(); };
-    window.addEventListener("focus", again);
+    window.addEventListener("focus", again);window.addEventListener("online",again);
+    const offline=()=>{if(visit!==scheduleVisit.current.n)return;scheduleVerified.current=null;courtVerified.current=null;mediaVerified.current=null;const turn=++scheduleTurn.current;const prior=lastConfirmedSchedule.current?.visit===visit&&lastConfirmedSchedule.current?.scope===scheduleScope?lastConfirmedSchedule.current:null;
+      setEvents(prior?.rows??[]);setRsvpMap(prior?.map??{});setScheduleRead({scope:scheduleScope,visit,status:"error",confirmedAt:prior?.at??null});setCourtRead({visit,turn,status:"held",rows:[]});setMediaRead({visit,turn,status:"held",rows:[]});};
+    window.addEventListener("offline",offline);
     document.addEventListener("visibilitychange", again);
-    return () => { window.removeEventListener("focus", again); document.removeEventListener("visibilitychange", again); };
+    return () => { window.removeEventListener("focus", again);window.removeEventListener("online",again);window.removeEventListener("offline",offline);document.removeEventListener("visibilitychange", again); };
   }, [loadEvents]);
 
   useEffect(() => { loadEvents(); }, [loadEvents]);
 
   // Saves events with ids chosen here, then checks which ones are really there.
   // "saved" | "failed" | "unknown". Trying again uses the same ids, so nothing is added twice.
+  const canActSchedule=()=>visit===scheduleVisit.current.n&&scheduleScope===scheduleVisit.current.scope&&scheduleVerified.current?.visit===visit&&scheduleVerified.current?.turn===scheduleTurn.current&&scheduleVerified.current?.scope===scheduleScope;
   const saveEvents = async (rows) => {
     const left = () => visit !== scheduleVisit.current.n;
     const stop = { result: "failed", message: "You switched teams or accounts, so nothing was added." };
     if (left()) return stop;
+    if(!canActSchedule())return {result:"failed",message:"Refresh the schedule before adding events."};
     const seen = {};
     const keys = rows.map((r) => { const k = JSON.stringify(r); seen[k] = (seen[k] || 0) + 1; return `${k}#${seen[k]}`; });
     // Kept on this device until the save is confirmed, so it still works after closing the app.
@@ -2475,6 +2525,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
     // Right before sending: same account, team and role on screen, and really signed in as a coach here.
     const coach = await confirmCoach(activeTeamId, userId);
     if (left()) return stop;
+    if(!canActSchedule())return {result:"failed",message:"Schedule refresh required before adding events."};
     if (!coach) return { result: "failed", message: coach === null ? "Your coach access to this team couldn't be checked, so nothing was added. Please try again." : "Your coach access to this team couldn't be confirmed, so nothing was added." };
     let failure = null;
     try { failure = (await sb.from("team_events").insert(withIds)).error; } catch (e) { failure = e; }
@@ -2493,7 +2544,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
   const createEvent = async () => {
     if(courtBusy||mediaBusy)return;
-    if(!currentEventForm||(scheduleHere==="loading"||scheduleHere==="denied")||visit!==scheduleVisit.current.n||eventWriter.current!==null)return;
+    if(!currentEventForm||!canActSchedule()||eventWriter.current!==null)return;
     if (!newEventTitle.trim() || !newEventDate || !newEventTime || !activeTeamId) return;
     const operation={visit};eventWriter.current=operation;setEventWriting(true);
     try {
@@ -2513,7 +2564,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
   const importBulkEvents = async () => {
     if(courtBusy||mediaBusy)return;
-    if(!currentEventForm||(scheduleHere==="loading"||scheduleHere==="denied")||visit!==scheduleVisit.current.n||eventWriter.current!==null)return;
+    if(!currentEventForm||!canActSchedule()||eventWriter.current!==null)return;
     const lines = bulkEventsText.split("\n").map((l) => l.trim()).filter(Boolean);
     if (lines.length === 0) return;
     const validTypes = ["practice", "game", "other"];
@@ -2553,13 +2604,17 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const deleteEvent = async (eventId) => {
-    if(courtBusy||mediaBusy)return;
-    setBusy(true); setDeleteNote("");
+    if(courtBusy||mediaBusy||!canActSchedule()||scheduleDeleteOp.current)return;
+    const authorized=await confirmCoach(activeTeamId,userId);
+    if(authorized!==true||!canActSchedule()||scheduleDeleteOp.current)return;
+    const operation={visit};scheduleDeleteOp.current=operation;setBusy(true); setDeleteNote("");
     let gone = null;
     try {
       const { data, error } = await sb.from("team_events").delete().eq("id", eventId).eq("team_id", activeTeamId).select("id");
       gone = error ? false : (data || []).length === 1 || null;
     } catch (e) {}
+    if(visit!==scheduleVisit.current.n||scheduleScope!==scheduleVisit.current.scope||scheduleDeleteOp.current!==operation)return;
+    if(!canActSchedule()){scheduleDeleteOp.current=null;setBusy(false);setDeleteNote("Deletion not confirmed. Refresh to check.");await latestLoadEvents.current();return;}
     if (gone === null) {
       // No clear answer. See if it's still there.
       try {
@@ -2567,7 +2622,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
         if (!check.error && Array.isArray(check.data)) gone = check.data.length === 0;
       } catch (e) {}
     }
-    setBusy(false);
+    if(visit!==scheduleVisit.current.n||scheduleDeleteOp.current!==operation)return;
+    scheduleDeleteOp.current=null;setBusy(false);
     if (gone) setDeletingEventId(null);
     else setDeleteNote(gone === false ? "That event wasn't deleted. Please try again." : "We couldn't confirm whether that event was deleted. Refresh to check.");
     await latestLoadEvents.current();
@@ -2576,11 +2632,17 @@ function GroupsHub({ session, onSignOut, initialView }) {
   // One save at a time for each event. The answer shown as saved is the one read back from the server.
   const rsvpBusy = useRef(new Set());
   const setRsvp = async (eventId, response) => {
-    if (rsvpBusy.current.has(eventId) || scheduleHere !== "ok") return;
+    if (rsvpBusy.current.has(eventId) || !canActSchedule()) return;
     rsvpBusy.current.add(eventId);
     const note = (v) => visit === scheduleVisit.current.n && setRsvpSave((prev) => ({ ...prev, [`${userId}:${eventId}`]: v }));
     note({ saving: true });
+    const auth=await confirmScheduleActor(activeTeamId,userId,activeTeam.role);
+    if(auth!=="ok"||!canActSchedule()){rsvpBusy.current.delete(eventId);note({note:"Refresh your schedule before answering."});await latestLoadEvents.current();return;}
     try { await sb.from("event_rsvps").upsert({ event_id: eventId, user_id: userId, response, responded_at: new Date().toISOString() }, { onConflict: "event_id,user_id" }); } catch (e) {}
+    if(visit!==scheduleVisit.current.n||scheduleScope!==scheduleVisit.current.scope){rsvpBusy.current.delete(eventId);return;}
+    if(!canActSchedule()){rsvpBusy.current.delete(eventId);note({note:"Answer not confirmed. Refresh to see whether it saved."});await latestLoadEvents.current();return;}
+    const readAuthority=await confirmScheduleActor(activeTeamId,userId,activeTeam.role);
+    if(readAuthority!=="ok"||!canActSchedule()){rsvpBusy.current.delete(eventId);note({note:"Answer not confirmed. Refresh to see whether it saved."});await latestLoadEvents.current();return;}
     let stored;
     try {
       const check = await sb.from("event_rsvps").select("response").eq("event_id", eventId).eq("user_id", userId);
@@ -2594,7 +2656,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const scheduleHere = scheduleScope && scheduleRead.scope === scheduleScope && scheduleRead.visit === visit ? scheduleRead.status : "loading";
   const upcomingEvents = (scheduleHere === "loading" || scheduleHere === "denied" ? [] : events).filter((e) => e.team_id === activeTeamId && new Date(e.start_time) >= new Date(Date.now() - 3 * 60 * 60 * 1000));
 
-  const canReadCourt=()=>visit===scheduleVisit.current.n&&scheduleVisit.current.scope===scheduleScope&&scheduleHere==="ok"&&courtVerified.current?.visit===visit&&courtVerified.current?.turn===scheduleTurn.current;
+  const canReadCourt=()=>canActSchedule()&&scheduleHere==="ok"&&courtVerified.current?.visit===visit&&courtVerified.current?.turn===scheduleTurn.current;
   const courtFresh=canReadCourt()&&courtRead.visit===visit&&courtRead.turn===scheduleTurn.current&&courtRead.status==="ok";
   const courtChange=useNativeCourtChange(sb,userId,activeTeamId,activeTeam?.role,{status:courtRead.visit===visit&&courtRead.status==="denied"?"denied":scheduleHere,
     events:courtFresh?courtRead.rows:[],canRead:canReadCourt,canAct:()=>canReadCourt()&&!eventWriting&&eventWriter.current===null&&!busy&&!mediaBusy,loadEvents:()=>latestLoadEvents.current()});
@@ -2626,13 +2688,12 @@ function GroupsHub({ session, onSignOut, initialView }) {
 
   useEffect(() => {
     if (!activeTeamId) return;
-    const channel = sb
+    const channel = connectOptionalRealtime(()=>sb
       .channel(`urgent-${activeTeamId}`)
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages" }, (payload) => {
         if (payload.new.is_urgent) loadUrgentBanner();
-      })
-      .subscribe();
-    return () => { sb.removeChannel(channel); };
+      }));
+    return () => { disconnectOptionalRealtime(channel); };
   }, [activeTeamId, loadUrgentBanner]);
 
   const [teamPlays, setTeamPlays] = useState([]);
@@ -2743,16 +2804,15 @@ function GroupsHub({ session, onSignOut, initialView }) {
       { onConflict: "channel_id,user_id" }
     ).then(() => {}, () => {});
 
-    const channel = sb
+    const channel = connectOptionalRealtime(()=>sb
       .channel(`messages-${activeChannelId}`)
       .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages", filter: `channel_id=eq.${activeChannelId}` }, async (payload) => {
         const row = payload.new;
         const { data: senderProfile } = await sb.from("profiles").select("full_name").eq("id", row.sender_id).single();
         setMessages((prev) => [...prev, { ...row, profiles: senderProfile }]);
-      })
-      .subscribe();
+      }));
 
-    return () => { cancelled = true; sb.removeChannel(channel); };
+    return () => { cancelled = true; disconnectOptionalRealtime(channel); };
   }, [activeChannelId]);
 
   useEffect(() => { _optionalChain([chatEndRef, 'access', _17 => _17.current, 'optionalAccess', _18 => _18.scrollIntoView, 'call', _19 => _19({ behavior: "smooth" })]); }, [messages]);
@@ -3392,8 +3452,8 @@ function GroupsHub({ session, onSignOut, initialView }) {
             , React.createElement('div', { className: "field-label", style: { marginBottom: 0 },}, "Upcoming Events" )
             , _optionalChain([activeTeam, 'optionalAccess', _36 => _36.role]) === "coach" && (
               React.createElement('div', { style: { display: "flex", gap: 8 },}
-                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting||courtBusy||mediaBusy, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
-                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting||courtBusy||mediaBusy, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere!=="ok"||eventWriting||courtBusy||mediaBusy, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere!=="ok"||eventWriting||courtBusy||mediaBusy, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
               )
             )
           )
@@ -3410,16 +3470,17 @@ function GroupsHub({ session, onSignOut, initialView }) {
                   , bulkEventsErrors.map((e, i) => React.createElement('div', { key: i,}, e))
                 )
               )
-              , React.createElement('button', { className: "generate-btn", disabled: busy||eventWriting||courtBusy||mediaBusy||scheduleHere==="loading"||scheduleHere==="denied", onClick: importBulkEvents,}, eventWriting ? "Importing…" : "Import Events")
+              , React.createElement('button', { className: "generate-btn", disabled: busy||eventWriting||courtBusy||mediaBusy||scheduleHere!=="ok", onClick: importBulkEvents,}, eventWriting ? "Importing…" : "Import Events")
             )
           )
           , currentEventForm && scheduleHere!=="denied" && showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
             React.createElement(CalendarUpload, { key: `${scheduleScope}:${visit}`, events: upcomingEvents, store: `calendar-imports:${userId}:${activeTeamId}`, disabled: busy || courtBusy || mediaBusy || scheduleHere !== "ok",
               onRefresh: async () => {
+                if(!canActSchedule())return null;
                 const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
                 try {
                   const r = await sb.from("team_events").select("id,team_id,title,event_type,start_time,location", { count: "exact" }).eq("team_id", activeTeamId).gte("start_time", since);
-                  return !r.error && Array.isArray(r.data) && r.count === r.data.length ? r.data : null;
+                  return canActSchedule()&&!r.error && Array.isArray(r.data) && r.count === r.data.length&&r.data.every(e=>e.team_id===activeTeamId) ? r.data : null;
                 } catch (e) { return null; }
               },
               onAdd: async (rows) => {
@@ -3461,14 +3522,15 @@ function GroupsHub({ session, onSignOut, initialView }) {
                 , React.createElement('label', { className: "field-label",}, "Location (optional)" )
                 , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
               )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||eventWriting||courtBusy||mediaBusy||scheduleHere==="loading"||scheduleHere==="denied", onClick: createEvent,}, eventWriting ? "Creating…" : "Create Event")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||eventWriting||courtBusy||mediaBusy||scheduleHere!=="ok", onClick: createEvent,}, eventWriting ? "Creating…" : "Create Event")
             )
           )
 
           , scheduleHere === "loading" && React.createElement('div', { className: "loading-row",}, "Loading events…" )
-          , ["error", "partial", "denied"].includes(scheduleHere) && (
+          , ["error", "partial", "denied","refreshing"].includes(scheduleHere) && (
             React.createElement('div', { className: "lock-note", role: "status", style: { marginTop: 10 },}
-              , scheduleHere === "denied" ? "Your access to this team couldn't be confirmed." : scheduleHere === "partial" ? "Your answers couldn't be loaded." : upcomingEvents.length ? "Couldn't refresh the schedule. It may be out of date." : "Couldn't load the schedule."
+              , scheduleHere === "denied" ? "Your access to this team couldn't be confirmed." : scheduleHere === "partial" ? "Your answers couldn't be loaded." : scheduleHere==="refreshing"?"Checking connection and schedule…":upcomingEvents.length?"Couldn't refresh the schedule. Last confirmed view only.": "Couldn't load the schedule."
+              , scheduleRead.confirmedAt&&["error","refreshing"].includes(scheduleHere)?React.createElement('div',{className:"lock-note"},"Last confirmed ",new Date(scheduleRead.confirmedAt).toLocaleTimeString([],{hour:"numeric",minute:"2-digit"}),". Refresh before answering or changing events."):null
               , React.createElement('button', { className: "small-btn", style: { minHeight: 44, marginTop: 6, display: "block" }, onClick: loadEvents,}, "Try Again")
             )
           )
@@ -3490,7 +3552,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                         , ev.location ? ` · ${ev.location}` : ""
                       )
                     )
-                    , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", title: "Delete event" , "aria-label": `Delete ${ev.title}`, onClick: () => { setDeleteNote(""); setDeletingEventId(ev.id); },}, "×")
+                    , _optionalChain([activeTeam, 'optionalAccess', _37 => _37.role]) === "coach" && React.createElement('button', { className: "mini-arrow", disabled:scheduleHere!=="ok", title: "Delete event" , "aria-label": `Delete ${ev.title}`, onClick: () => { setDeleteNote(""); setDeletingEventId(ev.id); },}, "×")
                   )
                   , React.createElement('div', { className: "event-rsvp-row",}
                     , React.createElement('button', { className: `rsvp-btn yes ${rsvp.mine === "yes" ? "active" : ""}`, disabled: !!saving.saving || scheduleHere !== "ok", onClick: () => setRsvp(ev.id, "yes"),}, "Yes (" , rsvp.yes === null ? "–" : rsvp.yes, ")")
@@ -3540,7 +3602,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                     React.createElement('div', { style: { marginTop: 10 },}
                       , React.createElement('div', { className: "lock-note", style: { marginBottom: 8, overflowWrap: "anywhere" },}, `Delete "${ev.title}"? Everyone's answers for it go too. This can't be undone.`)
                       , React.createElement('div', { style: { display: "flex", gap: 8 },}
-                        , React.createElement('button', { className: "small-btn danger", style: { minHeight: 44 }, disabled: busy||courtBusy||mediaBusy, onClick: () => deleteEvent(ev.id),}, busy ? "Deleting…" : "Yes, Delete")
+                        , React.createElement('button', { className: "small-btn danger", style: { minHeight: 44 }, disabled: busy||courtBusy||mediaBusy||scheduleHere!=="ok", onClick: () => deleteEvent(ev.id),}, busy ? "Deleting…" : "Yes, Delete")
                         , React.createElement('button', { className: "small-btn", style: { minHeight: 44 }, disabled: busy, onClick: () => setDeletingEventId(null),}, "Keep")
                       )
                       , deleteNote && React.createElement('div', { className: "error-text", role: "alert",}, deleteNote)
@@ -5200,11 +5262,10 @@ function GameStatsTool({ teamId, teamName, userId }) {
 
   useEffect(() => {
     if (!activeGameId) return;
-    const channel = sb
+    const channel = connectOptionalRealtime(()=>sb
       .channel(`stats-${activeGameId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "game_stat_entries", filter: `game_id=eq.${activeGameId}` }, () => { loadEntries(); })
-      .subscribe();
-    return () => { sb.removeChannel(channel); };
+      .on("postgres_changes", { event: "*", schema: "public", table: "game_stat_entries", filter: `game_id=eq.${activeGameId}` }, () => { loadEntries(); }));
+    return () => { disconnectOptionalRealtime(channel); };
   }, [activeGameId, loadEntries]);
 
   const addGamePlayer = async (side) => {
@@ -5535,11 +5596,10 @@ function BracketBuilder({ teamId, teamName, userId, readOnly }) {
 
   useEffect(() => {
     if (!activeBracketId) return;
-    const channel = sb
+    const channel = connectOptionalRealtime(()=>sb
       .channel(`bracket-${activeBracketId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "bracket_matches", filter: `bracket_id=eq.${activeBracketId}` }, () => { loadMatches(); })
-      .subscribe();
-    return () => { sb.removeChannel(channel); };
+      .on("postgres_changes", { event: "*", schema: "public", table: "bracket_matches", filter: `bracket_id=eq.${activeBracketId}` }, () => { loadMatches(); }));
+    return () => { disconnectOptionalRealtime(channel); };
   }, [activeBracketId, loadMatches]);
 
   const createBracket = async () => {
