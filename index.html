@@ -5349,6 +5349,7 @@ function ScopedGameStats({teamId,teamName,userId}) {
 const reviewPendingGameEdits=new Map();
 const reviewPendingNewGames=new Map();
 const reviewPendingPlayerAdds=new Map();
+const reviewPendingCategoryAdds=new Map();
 function GameStatsTool({ teamId, teamName, userId }) {
   const [roster, setRoster] = useState([]);
   const [listStatus,setListStatus]=useState({categories:"checking",roster:"checking",games:"checking"});
@@ -5450,38 +5451,94 @@ function GameStatsTool({ teamId, teamName, userId }) {
     r=>r.count===r.data.length&&r.data.every(x=>typeof x?.name==="string"),setRoster),[teamId,userId]);
   useEffect(()=>{loadRosterForStats();},[loadRosterForStats]);
 
-  const addPresetCategories = async () => {
-    if(editGate.current||writeRef.current.busy)return;
-    editGate.current=true;
-    try{
-      if(!await currentCoachForEdit())return;
-    setBusy(true);
-    try {
-      const rows = STAT_PRESET_CATEGORIES.map((name, i) => ({ team_id: teamId, name, sort_order: i, created_by: userId }));
-      await sb.from("stat_categories").insert(rows);
-      await loadCategories();
-    } catch (ex) {
-      alert(ex.message || "Could not add categories.");
-    } finally { setBusy(false); }
-    }finally{editGate.current=false;}
-  };
 
-  const addCategory = async () => {
-    if(editGate.current||writeRef.current.busy)return;
-    editGate.current=true;
+  // Team-wide categories are distinct stable IDs. Retry only the missing IDs of one
+  // deliberate operation, never infer category identity from display name.
+  const categoryAddKey=JSON.stringify([teamId,userId]);
+  const categoryNameRef=useRef(newCategoryName);categoryNameRef.current=newCategoryName;
+  const [categoryAddState,setCategoryAddState]=useState({status:reviewPendingCategoryAdds.has(categoryAddKey)?"held":"idle",message:reviewPendingCategoryAdds.has(categoryAddKey)?"A previous category addition is not confirmed. Check saved categories.":""});
+  const categoryAddPending=reviewPendingCategoryAdds.get(categoryAddKey);
+  const categoryAddLive=v=>alive.current&&visitRef.current===v;
+  const categoryAddMatch=(r,p)=>!!r&&r.id===p.id&&r.team_id===p.team_id&&r.name===p.name&&r.sort_order===p.sort_order&&r.created_by===p.created_by;
+  const categoryAddShape=r=>!!r&&typeof r.id==="string"&&r.id&&r.team_id===teamId&&typeof r.name==="string"&&Number.isSafeInteger(r.sort_order);
+  const categoryAddRead=async(op,v)=>{
+    if(!categoryAddLive(v)||await confirmCoach(teamId,userId)!==true||!categoryAddLive(v))throw Error("Current access unavailable");
+    const r=await sb.from("stat_categories").select("*",{count:"exact"}).eq("team_id",teamId).in("id",op.rows.map(x=>x.id));
+    if(!categoryAddLive(v)||await confirmCoach(teamId,userId)!==true||!categoryAddLive(v))throw Error("Current access unavailable");
+    if(r?.error||!Array.isArray(r.data)||r.count!==r.data.length||new Set(r.data.map(x=>x?.id)).size!==r.data.length||r.data.some(x=>!op.rows.some(p=>categoryAddMatch(x,p))))throw Error("Category receipt unavailable");
+    return r.data;
+  };
+  const categoryAddBaseline=async(op,remaining,v)=>{
+    if(!categoryAddLive(v)||await confirmCoach(teamId,userId)!==true||!categoryAddLive(v))throw Error("Current access unavailable");
+    const r=await sb.from("stat_categories").select("*",{count:"exact"}).eq("team_id",teamId).order("sort_order");
+    if(!categoryAddLive(v)||r?.error||!Array.isArray(r.data)||r.count!==r.data.length||new Set(r.data.map(x=>x?.id)).size!==r.data.length||r.data.some(x=>!categoryAddShape(x)))throw Error("Current category list unavailable");
+    const original=r.data.filter(x=>!op.rows.some(p=>p.id===x.id));
+    const attempted=r.data.filter(x=>op.rows.some(p=>p.id===x.id));
+    if(original.length!==op.baseline.length||op.baseline.some(b=>!original.some(x=>x.id===b.id&&x.name===b.name&&x.sort_order===b.sort_order))||
+      attempted.some(x=>!op.rows.some(p=>categoryAddMatch(x,p)))||remaining.some(p=>attempted.some(x=>x.id===p.id)))throw Error("Category list changed; check saved categories.");
+    if(await confirmCoach(teamId,userId)!==true||!categoryAddLive(v))throw Error("Current access unavailable");
+  };
+  const categoryAddHold=message=>{if(alive.current)setCategoryAddState({status:"held",message:message||"Category addition not confirmed. Check saved categories; no retry was sent."});};
+  const categoryAddFinish=async(op,found,v)=>{
+    if(!categoryAddLive(v)||reviewPendingCategoryAdds.get(categoryAddKey)!==op||found.length!==op.rows.length||op.rows.some(p=>!found.some(x=>categoryAddMatch(x,p))))return false;
+    reviewPendingCategoryAdds.delete(categoryAddKey);
+    if(op.kind==="custom"&&categoryNameRef.current===op.rawName)setNewCategoryName("");
+    setCategoryAddState({status:"idle",message:"Categories saved and confirmed."});
+    await loadCategories();
+    return true;
+  };
+  const categoryAddSend=async(op,v,retry=false)=>{
+    if(!categoryAddLive(v)||editGate.current||writeRef.current.busy||op.busy||reviewPendingCategoryAdds.get(categoryAddKey)!==op)return;
+    editGate.current=true;op.busy=true;setBusy(true);setCategoryAddState({status:"saving",message:""});
     try{
-      if(!await currentCoachForEdit())return;
-    if (!newCategoryName.trim()) return;
-    setBusy(true);
-    try {
-      const { error } = await sb.from("stat_categories").insert({ team_id: teamId, name: newCategoryName.trim(), sort_order: categories.length, created_by: userId });
-      if (error) throw error;
-      setNewCategoryName("");
-      await loadCategories();
-    } catch (ex) {
-      alert(ex.message || "Could not add category.");
-    } finally { setBusy(false); }
-    }finally{editGate.current=false;}
+      if(await currentCoachForEdit()!==true||!categoryAddLive(v))throw Error("Current access unavailable");
+      let found=[];
+      if(retry){found=await categoryAddRead(op,v);if(found.length===op.rows.length){await categoryAddFinish(op,found,v);return;}}
+      const remaining=op.rows.filter(p=>!found.some(x=>x.id===p.id));
+      await categoryAddBaseline(op,remaining,v);
+      if(!categoryAddLive(v))throw Error("Game visit changed");
+      const r=await sb.from("stat_categories").insert(remaining.length===1?remaining[0]:remaining).select("*");
+      if(!categoryAddLive(v)||r?.error||!Array.isArray(r.data)||r.data.length!==remaining.length||new Set(r.data.map(x=>x?.id)).size!==r.data.length||r.data.some(x=>!remaining.some(p=>categoryAddMatch(x,p))))throw Error("Category receipt unavailable");
+      const saved=await categoryAddRead(op,v);
+      if(!await categoryAddFinish(op,saved,v))throw Error("Category readback unavailable");
+    }catch(e){categoryAddHold();}
+    finally{op.busy=false;editGate.current=false;if(alive.current)setBusy(false);}
+  };
+  const beginCategoryAdd=(kind)=>{
+    const v=visit;
+    if(!listReady||!categoryAddLive(v)||editGate.current||writeRef.current.busy||reviewPendingCategoryAdds.has(categoryAddKey))return;
+    const rawName=categoryNameRef.current;
+    if(kind==="custom"&&!rawName.trim())return;
+    if(kind==="preset"&&categories.length)return;
+    if(categories.some(r=>!categoryAddShape(r))){setCategoryAddState({status:"idle",message:"The current category order could not be verified. Nothing was sent."});return;}
+    const names=kind==="preset"?STAT_PRESET_CATEGORIES:[rawName.trim()];
+    let rows;try{rows=names.map((name,i)=>({id:newRowId(),team_id:teamId,name,sort_order:kind==="preset"?i:categories.length,created_by:userId}));}
+    catch(e){setCategoryAddState({status:"idle",message:"Safe category identifiers could not be created. Nothing was sent."});return;}
+    const op={busy:false,kind,rawName,rows,baseline:categories.map(x=>({id:x.id,name:x.name,sort_order:x.sort_order}))};
+    reviewPendingCategoryAdds.set(categoryAddKey,op);categoryAddSend(op,v,false);
+  };
+  const addPresetCategories=()=>beginCategoryAdd("preset");
+  const addCategory=()=>beginCategoryAdd("custom");
+  const checkSavedCategories=async()=>{
+    const op=reviewPendingCategoryAdds.get(categoryAddKey),v=visit;
+    if(!op||!categoryAddLive(v)||!listReady)return;
+    if(op.busy||editGate.current||writeRef.current.busy){categoryAddHold("A previous addition is still settling. Check again; no retry was sent.");return;}
+    editGate.current=true;op.busy=true;setCategoryAddState({status:"checking",message:"Checking saved categories…"});
+    try{
+      const found=await categoryAddRead(op,v);
+      if(!categoryAddLive(v))throw Error("Game visit changed");
+      if(found.length===op.rows.length){await categoryAddFinish(op,found,v);return;}
+      const missing=op.rows.filter(p=>!found.some(x=>x.id===p.id));
+      await categoryAddBaseline(op,missing,v);
+      if(!categoryAddLive(v))throw Error("Game visit changed");
+      setCategoryAddState({status:"absent",message:found.length+" of "+op.rows.length+" confirmed. Retry only the missing original IDs if you choose."});
+    }catch(e){categoryAddHold("Could not verify saved categories or the original category list. No retry was sent.");}
+    finally{op.busy=false;editGate.current=false;}
+  };
+  const retryMissingCategories=()=>{
+    const op=reviewPendingCategoryAdds.get(categoryAddKey),v=visit;
+    if(!op||op.busy||categoryAddState.status!=="absent"||!categoryAddLive(v))return;
+    categoryAddSend(op,v,true);
   };
 
   const removeCategory = async (id) => {
@@ -6070,8 +6127,12 @@ function GameStatsTool({ teamId, teamName, userId }) {
 
           , React.createElement('div', { className: "card",}
             , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Stat Categories" )
+            , categoryAddState.message&&React.createElement('div',{className:"lock-note",role:"status"},categoryAddState.message)
+            , categoryAddPending&&categoryAddState.status!=="saving"&&React.createElement('div',{style:{display:"flex",gap:8,flexWrap:"wrap",margin:"8px 0"}},
+              React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:categoryAddState.status==="checking",onClick:checkSavedCategories},"Check saved categories"),
+              categoryAddState.status==="absent"&&React.createElement('button',{className:"small-btn add",style:{minHeight:44},onClick:retryMissingCategories},"Retry missing categories"))
             , categoriesLoaded && categories.length === 0 && (
-              React.createElement('button', { className: "generate-btn secondary" , disabled: busy, onClick: addPresetCategories,}, "Add Standard Categories (PTS, REB, AST, STL, BLK, TO, Fouls)"         )
+              React.createElement('button', { className: "generate-btn secondary" , disabled: busy||!!categoryAddPending, onClick: addPresetCategories,}, "Add Standard Categories (PTS, REB, AST, STL, BLK, TO, Fouls)"         )
             )
             , categories.length > 0 && (
               React.createElement('div', { className: "chip-row", style: { marginBottom: 10 },}
@@ -6082,7 +6143,7 @@ function GameStatsTool({ teamId, teamName, userId }) {
             )
             , React.createElement('div', { style: { display: "flex", gap: 8, flexWrap: "wrap" },}
               , React.createElement('input', { className: "text-input", style: { flex: 1, minWidth: 140 }, value: newCategoryName, onChange: (e) => setNewCategoryName(e.target.value), placeholder: "Custom category (e.g. Charges Taken)"    , onKeyDown: (e) => { if (e.key === "Enter") addCategory(); },} )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy, onClick: addCategory,}, "Add")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||!!categoryAddPending, onClick: addCategory,}, "Add")
             )
           )
 
