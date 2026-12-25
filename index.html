@@ -5348,6 +5348,7 @@ function ScopedGameStats({teamId,teamName,userId}) {
 }
 const reviewPendingGameEdits=new Map();
 const reviewPendingNewGames=new Map();
+const reviewPendingPlayerAdds=new Map();
 function GameStatsTool({ teamId, teamName, userId }) {
   const [roster, setRoster] = useState([]);
   const [listStatus,setListStatus]=useState({categories:"checking",roster:"checking",games:"checking"});
@@ -5648,32 +5649,113 @@ function GameStatsTool({ teamId, teamName, userId }) {
     return () => { disconnectOptionalRealtime(channel); };
   }, [activeGameId, loadEntries]);
 
-  const addGamePlayer=async side=>{
-    const v=visit;
-    if(!playerInputCurrent(v)||editGate.current||writeRef.current.busy)return;
-    const draft={rosterId:newUsRosterId,oppName:newOppName,oppJersey:newOppJersey};
-    editGate.current=true;setBusy(true);
+
+  // Existing add workflows use exact per-attempt IDs and explicit reconciliation.
+  // Actual UUID/unique/FK/RLS and old clients still need server proof before release.
+  const [gamePlayerAddState,setGamePlayerAddState]=useState({visit:null,status:"idle",message:""});
+  const gamePlayerAddPending=reviewPendingPlayerAdds.get(scopeKey);
+  const gamePlayerAddHere=gamePlayerAddState.visit===visit?gamePlayerAddState.status:(gamePlayerAddPending?"held":"idle");
+  const gamePlayerAddMessage=gamePlayerAddState.visit===visit?gamePlayerAddState.message:(gamePlayerAddPending?"A previous player addition is not confirmed. Check saved players.":"");
+  const playerAddLive=v=>alive.current&&visitRef.current===v;
+  const jerseyMatches=(a,b)=>a===null||b===null?a===b:typeof a!=="undefined"&&typeof b!=="undefined"&&String(a)===String(b);
+  const playerAddMatches=(row,payload)=>!!row&&row.id===payload.id&&row.game_id===payload.game_id&&row.team_id===payload.team_id&&row.side===payload.side&&row.roster_id===payload.roster_id&&row.name===payload.name&&jerseyMatches(row.jersey_number,payload.jersey_number);
+  const playerAddRead=async(op,v)=>{
+    if(!playerAddLive(v)||await confirmCoach(teamId,userId)!==true||!playerAddLive(v))throw Error("Current access unavailable");
+    const r=await sb.from("game_players").select("*",{count:"exact"}).eq("team_id",teamId).eq("game_id",op.gameId).in("id",op.rows.map(x=>x.id));
+    if(!playerAddLive(v)||await confirmCoach(teamId,userId)!==true||!playerAddLive(v))throw Error("Current access unavailable");
+    if(r?.error||!Array.isArray(r.data)||r.count!==r.data.length||new Set(r.data.map(x=>x?.id)).size!==r.data.length||r.data.some(x=>!op.rows.some(p=>playerAddMatches(x,p))))throw Error("Player identity could not be verified");
+    return r.data;
+  };
+  const playerAddEligibility=async(op,remaining,v)=>{
+    if(!playerAddLive(v)||await confirmCoach(teamId,userId)!==true||!playerAddLive(v))throw Error("Current access unavailable");
+    const current=await sb.from("game_players").select("*",{count:"exact"}).eq("team_id",teamId).eq("game_id",op.gameId);
+    if(!playerAddLive(v)||current?.error||!Array.isArray(current.data)||current.count!==current.data.length||new Set(current.data.map(p=>p?.id)).size!==current.data.length||current.data.some(p=>!p||typeof p.id!=="string"||!p.id||p.team_id!==teamId||p.game_id!==op.gameId||!["us","opponent"].includes(p.side)))throw Error("Game roster unavailable");
+    // If another person created the same own-roster participation under a different ID, do not guess or duplicate it.
+    if(remaining.some(p=>current.data.some(x=>x.id===p.id||p.roster_id!==null&&x.roster_id===p.roster_id)))throw Error("The game roster changed. Check saved players.");
+    const own=remaining.filter(p=>p.side==="us");
+    if(own.length){
+      const r=await sb.from("team_roster").select("*",{count:"exact"}).eq("team_id",teamId).in("id",own.map(x=>x.roster_id));
+      if(!playerAddLive(v)||r?.error||!Array.isArray(r.data)||r.count!==r.data.length||r.data.length!==own.length||new Set(r.data.map(x=>x?.id)).size!==r.data.length||
+        r.data.some(x=>!x||x.team_id!==teamId||!own.some(p=>x.id===p.roster_id&&x.name===p.name&&jerseyMatches(x.jersey_number||null,p.jersey_number))))throw Error("The team roster changed. Check saved players.");
+    }
+    if(await confirmCoach(teamId,userId)!==true||!playerAddLive(v))throw Error("Current access unavailable");
+  };
+  const playerAddHold=(op,v,message)=>{
+    if(alive.current&&visitRef.current===v)setGamePlayerAddState({visit:v,status:"held",message:message||"Player addition not confirmed. Check saved players; no retry was sent."});
+  };
+  const playerAddFinish=async(op,found,v)=>{
+    if(!playerAddLive(v)||reviewPendingPlayerAdds.get(op.key)!==op||found.length!==op.rows.length||op.rows.some(p=>!found.some(x=>playerAddMatches(x,p))))return false;
+    reviewPendingPlayerAdds.delete(op.key);
+    const current=gamePlayerDrafts.current.get(op.key)||{rosterId:"",oppName:"",oppJersey:""};
+    if(op.kind==="us"&&current.rosterId===op.draft.rosterId)gamePlayerDraftSet("rosterId","");
+    if(op.kind==="opponent"&&current.oppName===op.draft.oppName&&current.oppJersey===op.draft.oppJersey){gamePlayerDraftSet("oppName","");gamePlayerDraftSet("oppJersey","");}
+    setGamePlayerAddState({visit:v,status:"idle",message:"Players saved and confirmed."});
+    // Refresh the exact player list; read failure holds entry instead of claiming a complete list.
+    await loadGamePlayers();
+    return true;
+  };
+  const sendPlayerAdd=async(op,v,retry=false)=>{
+    if(!playerAddLive(v)||editGate.current||writeRef.current.busy||op.busy||reviewPendingPlayerAdds.get(op.key)!==op)return;
+    editGate.current=true;op.busy=true;setBusy(true);
+    setGamePlayerAddState({visit:v,status:"saving",message:""});
     try{
-      if(!await currentCoachForEdit()||!playerInputCurrent(v))return;
-      let payload;
-      if(side==="us"){
-        const current=playerInputScope.current;
-        const rp=current.roster.find(r=>r.id===draft.rosterId&&r.team_id===teamId);
-        if(!rp||current.players.some(p=>p.roster_id===rp.id)){setGamePlayerInputNotice("That roster choice is no longer available. Pick again.");return;}
-        payload={game_id:activeGameId,team_id:teamId,side:"us",name:rp.name,jersey_number:rp.jersey_number||null,roster_id:rp.id};
-      }else{
-        if(!draft.oppName.trim())return;
-        payload={game_id:activeGameId,team_id:teamId,side:"opponent",name:draft.oppName.trim(),jersey_number:draft.oppJersey.trim()||null,roster_id:null};
+      if(!await currentCoachForEdit()||!playerInputCurrent(v))throw Error("Current access unavailable");
+      let found=[];
+      if(retry){
+        found=await playerAddRead(op,v);
+        if(found.length===op.rows.length){await playerAddFinish(op,found,v);return;}
       }
-      const {error}=await sb.from("game_players").insert(payload);
-      if(!alive.current||visitRef.current!==v)return;
-      if(error)throw error;
-      const latest=gamePlayerDrafts.current.get(scopeKey)||{rosterId:"",oppName:"",oppJersey:""};
-      if(side==="us"&&latest.rosterId===draft.rosterId)gamePlayerDraftSet("rosterId","");
-      if(side==="opponent"&&latest.oppName===draft.oppName&&latest.oppJersey===draft.oppJersey){gamePlayerDraftSet("oppName","");gamePlayerDraftSet("oppJersey","");}
-      await loadGamePlayers();
-    }catch(ex){if(alive.current&&visitRef.current===v)alert(ex.message||"Could not add player.");}
-    finally{editGate.current=false;if(alive.current)setBusy(false);}
+      const remaining=op.rows.filter(p=>!found.some(x=>x.id===p.id));
+      await playerAddEligibility(op,remaining,v);
+      if(!playerAddLive(v))throw Error("Game visit changed");
+      const r=await sb.from("game_players").insert(remaining.length===1?remaining[0]:remaining).select("*");
+      if(!playerAddLive(v)||r?.error||!Array.isArray(r.data)||r.data.length!==remaining.length||new Set(r.data.map(x=>x?.id)).size!==r.data.length||r.data.some(x=>!remaining.some(p=>playerAddMatches(x,p))))throw Error("Player receipt not confirmed");
+      const saved=await playerAddRead(op,v);
+      if(!await playerAddFinish(op,saved,v))throw Error("Player readback not confirmed");
+    }catch(e){playerAddHold(op,v);}
+    finally{op.busy=false;editGate.current=false;if(alive.current)setBusy(false);}
+  };
+  const beginPlayerAdd=(rows,kind,draft)=>{
+    const v=visit;
+    if(!rows.length||!playerInputCurrent(v)||editGate.current||writeRef.current.busy||reviewPendingPlayerAdds.has(scopeKey))return;
+    let exact;try{exact=rows.map(p=>({...p,id:newRowId()}));}catch(e){setGamePlayerAddState({visit:v,status:"idle",message:"Safe player identifiers could not be created. Nothing was sent."});return;}
+    const op={busy:false,key:scopeKey,gameId:activeGameId,kind,draft,rows:exact};
+    reviewPendingPlayerAdds.set(scopeKey,op);sendPlayerAdd(op,v,false);
+  };
+  const addGamePlayer=side=>{
+    const v=visit;
+    if(!playerInputCurrent(v)||editGate.current||writeRef.current.busy||reviewPendingPlayerAdds.has(scopeKey))return;
+    const draft={rosterId:newUsRosterId,oppName:newOppName,oppJersey:newOppJersey};
+    if(side==="us"){
+      const current=playerInputScope.current;
+      const p=current.roster.find(r=>r.id===draft.rosterId&&r.team_id===teamId);
+      if(!p||current.players.some(x=>x.roster_id===p.id)){setGamePlayerInputNotice("That roster choice is no longer available. Pick again.");return;}
+      beginPlayerAdd([{game_id:activeGameId,team_id:teamId,side:"us",name:p.name,jersey_number:p.jersey_number||null,roster_id:p.id}],"us",draft);
+    }else{
+      if(!draft.oppName.trim())return;
+      beginPlayerAdd([{game_id:activeGameId,team_id:teamId,side:"opponent",name:draft.oppName.trim(),jersey_number:draft.oppJersey.trim()||null,roster_id:null}],"opponent",draft);
+    }
+  };
+  const checkSavedPlayers=async()=>{
+    const op=reviewPendingPlayerAdds.get(scopeKey),v=visit;
+    if(!op||!playerAddLive(v))return;
+    if(op.busy||editGate.current||writeRef.current.busy){playerAddHold(op,v,"A previous addition is still settling. Check again; no retry was sent.");return;}
+    editGate.current=true;op.busy=true;setGamePlayerAddState({visit:v,status:"checking",message:"Checking saved players…"});
+    try{
+      const found=await playerAddRead(op,v);
+      if(!playerAddLive(v))return;
+      if(found.length===op.rows.length){await playerAddFinish(op,found,v);return;}
+      const missing=op.rows.filter(p=>!found.some(x=>x.id===p.id));
+      await playerAddEligibility(op,missing,v);
+      if(!playerAddLive(v))return;
+      setGamePlayerAddState({visit:v,status:"absent",message:found.length+" of "+op.rows.length+" confirmed. Retry only the missing original IDs if you choose."});
+    }catch(e){playerAddHold(op,v,"Could not verify saved players or current roster. No retry was sent.");}
+    finally{op.busy=false;editGate.current=false;}
+  };
+  const retryMissingPlayers=()=>{
+    const op=reviewPendingPlayerAdds.get(scopeKey),v=visit;
+    if(!op||op.busy||gamePlayerAddHere!=="absent"||!playerAddLive(v))return;
+    sendPlayerAdd(op,v,true);
   };
 
   const removeGamePlayer = async (id) => {
@@ -5688,23 +5770,12 @@ function GameStatsTool({ teamId, teamName, userId }) {
     }finally{editGate.current=false;}
   };
 
-  const addFullRoster=async()=>{
+  const addFullRoster=()=>{
     const v=visit;
-    if(!playerInputCurrent(v)||editGate.current||writeRef.current.busy)return;
-    editGate.current=true;setBusy(true);
-    try{
-      if(!await currentCoachForEdit()||!playerInputCurrent(v))return;
-      const now=playerInputScope.current;
-      const ids=new Set(now.players.map(p=>p.roster_id).filter(Boolean));
-      const toAdd=now.roster.filter(r=>r.team_id===teamId&&!ids.has(r.id));
-      if(!toAdd.length)return;
-      const rows=toAdd.map(r=>({game_id:activeGameId,team_id:teamId,side:"us",name:r.name,jersey_number:r.jersey_number||null,roster_id:r.id}));
-      const {error}=await sb.from("game_players").insert(rows);
-      if(!alive.current||visitRef.current!==v)return;
-      if(error)throw error;
-      await loadGamePlayers();
-    }catch(ex){if(alive.current&&visitRef.current===v)alert(ex.message||"Could not add the full roster.");}
-    finally{editGate.current=false;if(alive.current)setBusy(false);}
+    if(!playerInputCurrent(v)||editGate.current||writeRef.current.busy||reviewPendingPlayerAdds.has(scopeKey))return;
+    const now=playerInputScope.current,ids=new Set(now.players.map(p=>p.roster_id).filter(Boolean));
+    const rows=now.roster.filter(r=>r.team_id===teamId&&!ids.has(r.id)).map(r=>({game_id:activeGameId,team_id:teamId,side:"us",name:r.name,jersey_number:r.jersey_number||null,roster_id:r.id}));
+    beginPlayerAdd(rows,"batch",{});
   };
 
   const runStatQueue=async(state)=>{
@@ -6018,6 +6089,10 @@ function GameStatsTool({ teamId, teamName, userId }) {
           , React.createElement('div', { className: "card",}
             , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Players in This Game"   )
             , gamePlayerInputNotice&&React.createElement('div',{className:"lock-note",role:"status"},gamePlayerInputNotice)
+            , gamePlayerAddMessage&&React.createElement('div',{className:"lock-note",role:"status"},gamePlayerAddMessage)
+            , gamePlayerAddPending&&gamePlayerAddHere!=="saving"&&React.createElement('div',{style:{display:"flex",gap:8,flexWrap:"wrap",margin:"8px 0"}},
+              React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:gamePlayerAddHere==="checking",onClick:checkSavedPlayers},"Check saved players"),
+              gamePlayerAddHere==="absent"&&React.createElement('button',{className:"small-btn add",style:{minHeight:44},onClick:retryMissingPlayers},"Retry missing players"))
             , React.createElement('div', { className: "field-label", style: { marginBottom: 6, fontSize: 11 },}, teamName)
             , React.createElement('div', { className: "chip-row", style: { marginBottom: 8 },}
               , usPlayers.map((p) => (
@@ -6029,8 +6104,8 @@ function GameStatsTool({ teamId, teamName, userId }) {
                 , React.createElement('option', { value: "",}, "Pick from roster…"  )
                 , roster.filter((r) => !rosterIdsInGame.has(r.id)).map((r) => React.createElement('option', { key: r.id, value: r.id,}, r.name, r.jersey_number ? ` (#${r.jersey_number})` : ""))
               )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !playerInputReady || !newUsRosterId, onClick: () => addGamePlayer("us"),}, "Add")
-              , React.createElement('button', { className: "generate-btn secondary", style: { width: "auto", marginTop: 0 }, disabled: busy || !playerInputReady || roster.filter((r) => !rosterIdsInGame.has(r.id)).length === 0, onClick: addFullRoster, title: "Add every roster player not already in this game",}, "+ Add Full Roster")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !!gamePlayerAddPending || !playerInputReady || !newUsRosterId, onClick: () => addGamePlayer("us"),}, "Add")
+              , React.createElement('button', { className: "generate-btn secondary", style: { width: "auto", marginTop: 0 }, disabled: busy || !!gamePlayerAddPending || !playerInputReady || roster.filter((r) => !rosterIdsInGame.has(r.id)).length === 0, onClick: addFullRoster, title: "Add every roster player not already in this game",}, "+ Add Full Roster")
             )
 
             , React.createElement('div', { className: "field-label", style: { marginBottom: 6, fontSize: 11 },}, "Opponent")
@@ -6042,7 +6117,7 @@ function GameStatsTool({ teamId, teamName, userId }) {
             , React.createElement('div', { style: { display: "flex", gap: 8, flexWrap: "wrap" },}
               , React.createElement('input', { className: "text-input", style: { width: 70 }, value: newOppJersey, disabled: !playerInputReady, onChange: (e) => gamePlayerDraftSet("oppJersey",e.target.value), placeholder: "#",} )
               , React.createElement('input', { className: "text-input", style: { flex: 1, minWidth: 120 }, value: newOppName, disabled: !playerInputReady, onChange: (e) => gamePlayerDraftSet("oppName",e.target.value), placeholder: "Opponent player name"  , onKeyDown: (e) => { if (e.key === "Enter") addGamePlayer("opponent"); },} )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !playerInputReady || !newOppName.trim(), onClick: () => addGamePlayer("opponent"),}, "Add")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy || !!gamePlayerAddPending || !playerInputReady || !newOppName.trim(), onClick: () => addGamePlayer("opponent"),}, "Add")
             )
           )
 
