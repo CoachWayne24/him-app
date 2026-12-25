@@ -2136,6 +2136,20 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const scheduleVisit = useRef({ scope: null, n: 0 }); // a new number every time any of them changes, even A to B to A
   if (scheduleVisit.current.scope !== scheduleScope) scheduleVisit.current = { scope: scheduleScope, n: scheduleVisit.current.n + 1 };
   const visit = scheduleVisit.current.n;
+  const [eventFormVisit,setEventFormVisit]=useState(visit);
+  const [eventWriting,setEventWriting]=useState(false);
+  const eventWriter=useRef(null);
+  // The form belongs to the same account, team and role as its first input.
+  // Same-visit refresh preserves input; a new visit discards it before paint.
+  React.useLayoutEffect(()=>{
+    setEventFormVisit(visit);
+    setShowNewEvent(false);setShowBulkEvents(false);
+    setNewEventTitle("");setNewEventType("practice");setNewEventDate("");setNewEventTime("");setNewEventLocation("");
+    setBulkEventsText("");setBulkEventsErrors([]);
+    setEventWriting(false);
+    eventWriter.current=null;
+  },[visit]);
+  const currentEventForm=eventFormVisit===visit&&activeTeam?.role==="coach";
   useEffect(() => () => { scheduleVisit.current = { scope: null, n: scheduleVisit.current.n + 1 }; }, []);
   const loadEvents = useCallback(async () => {
     if (visit !== scheduleVisit.current.n) return; // an old copy of this function, from an earlier visit
@@ -2243,23 +2257,26 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const eventProblem = (r) => (r.result === "unknown" ? "We couldn't confirm whether that saved. Check your connection, then tap the button again. It won't be added twice." : r.message || "That didn't save. Please try again.");
 
   const createEvent = async () => {
+    if(!currentEventForm||(scheduleHere==="loading"||scheduleHere==="denied")||visit!==scheduleVisit.current.n||eventWriter.current!==null)return;
     if (!newEventTitle.trim() || !newEventDate || !newEventTime || !activeTeamId) return;
-    setBusy(true);
+    const operation={visit};eventWriter.current=operation;setEventWriting(true);
     try {
       const startTime = new Date(`${newEventDate}T${newEventTime}`).toISOString();
       const saved = await saveEvents([{
         team_id: activeTeamId, title: newEventTitle.trim(), event_type: newEventType,
         start_time: startTime, location: newEventLocation.trim() || null, created_by: userId,
       }]);
+      if(visit!==scheduleVisit.current.n||eventWriter.current!==operation)return;
       if (saved.result !== "saved") { alert(eventProblem(saved)); return; }
       setNewEventTitle(""); setNewEventLocation(""); setNewEventDate(""); setNewEventTime(""); setShowNewEvent(false);
       await latestLoadEvents.current();
     } catch (ex) {
-      alert(ex.message || "Could not create event.");
-    } finally { setBusy(false); }
+      if(visit===scheduleVisit.current.n&&eventWriter.current===operation)alert(ex.message || "Could not create event.");
+    } finally {if(visit===scheduleVisit.current.n&&eventWriter.current===operation){eventWriter.current=null;setEventWriting(false);}}
   };
 
   const importBulkEvents = async () => {
+    if(!currentEventForm||(scheduleHere==="loading"||scheduleHere==="denied")||visit!==scheduleVisit.current.n||eventWriter.current!==null)return;
     const lines = bulkEventsText.split("\n").map((l) => l.trim()).filter(Boolean);
     if (lines.length === 0) return;
     const validTypes = ["practice", "game", "other"];
@@ -2285,16 +2302,17 @@ function GroupsHub({ session, onSignOut, initialView }) {
     });
     setBulkEventsErrors(errors);
     if (rows.length === 0) return;
-    setBusy(true);
+    const operation={visit};eventWriter.current=operation;setEventWriting(true);
     try {
       const saved = await saveEvents(rows);
+      if(visit!==scheduleVisit.current.n||eventWriter.current!==operation)return;
       if (saved.result !== "saved") { alert(eventProblem(saved)); return; }
       setBulkEventsText(unread.join("\n")); // keep only the lines that still need fixing
       if (errors.length === 0) setShowBulkEvents(false);
       await latestLoadEvents.current();
     } catch (ex) {
-      alert(ex.message || "Could not import events.");
-    } finally { setBusy(false); }
+      if(visit===scheduleVisit.current.n&&eventWriter.current===operation)alert(ex.message || "Could not import events.");
+    } finally {if(visit===scheduleVisit.current.n&&eventWriter.current===operation){eventWriter.current=null;setEventWriting(false);}}
   };
 
   const deleteEvent = async (eventId) => {
@@ -3126,28 +3144,28 @@ function GroupsHub({ session, onSignOut, initialView }) {
             , React.createElement('div', { className: "field-label", style: { marginBottom: 0 },}, "Upcoming Events" )
             , _optionalChain([activeTeam, 'optionalAccess', _36 => _36.role]) === "coach" && (
               React.createElement('div', { style: { display: "flex", gap: 8 },}
-                , React.createElement('button', { className: "small-btn add" , onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
-                , React.createElement('button', { className: "small-btn add" , onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
               )
             )
           )
 
-          , showBulkEvents && (
+          , currentEventForm && scheduleHere!=="denied" && showBulkEvents && (
             React.createElement('div', { className: "new-group-form", style: { marginTop: 12 },}
               , React.createElement('div', { className: "lock-note", style: { marginBottom: 8 },}, "One event per line: "
                     , React.createElement('b', null, "Title | Type | Date | Time | Location"        ), " — Type is practice, game, or other. Location is optional."
                 , React.createElement('br', null ), "Example: " , React.createElement('span', { style: { fontFamily: "monospace" },}, "vs Eagles | game | 2026-08-15 | 10:00 | Lincoln Gym"          )
               )
-              , React.createElement('textarea', { className: "text-input", style: { minHeight: 110, fontFamily: "monospace", fontSize: 12 }, value: bulkEventsText, onChange: (e) => setBulkEventsText(e.target.value), placeholder: "vs Eagles | game | 2026-08-15 | 10:00 | Lincoln Gym\nTuesday Practice | practice | 2026-08-18 | 18:00 | Home Court",} )
+              , React.createElement('textarea', { className: "text-input", style: { minHeight: 110, fontFamily: "monospace", fontSize: 12 }, disabled:eventWriting, value: bulkEventsText, onChange: (e) => setBulkEventsText(e.target.value), placeholder: "vs Eagles | game | 2026-08-15 | 10:00 | Lincoln Gym\nTuesday Practice | practice | 2026-08-18 | 18:00 | Home Court",} )
               , bulkEventsErrors.length > 0 && (
                 React.createElement('div', { className: "error-text",}
                   , bulkEventsErrors.map((e, i) => React.createElement('div', { key: i,}, e))
                 )
               )
-              , React.createElement('button', { className: "generate-btn", disabled: busy, onClick: importBulkEvents,}, busy ? "Importing…" : "Import Events")
+              , React.createElement('button', { className: "generate-btn", disabled: busy||eventWriting||scheduleHere==="loading"||scheduleHere==="denied", onClick: importBulkEvents,}, eventWriting ? "Importing…" : "Import Events")
             )
           )
-          , showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
+          , currentEventForm && scheduleHere!=="denied" && showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
             React.createElement(CalendarUpload, { key: `${scheduleScope}:${visit}`, events: upcomingEvents, store: `calendar-imports:${userId}:${activeTeamId}`, disabled: busy || scheduleHere !== "ok",
               onRefresh: async () => {
                 const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
@@ -3166,35 +3184,35 @@ function GroupsHub({ session, onSignOut, initialView }) {
               },} )
           )
 
-          , showNewEvent && (
+          , currentEventForm && scheduleHere!=="denied" && showNewEvent && (
             React.createElement('div', { className: "new-group-form", style: { marginTop: 12 },}
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Title")
-                , React.createElement('input', { className: "text-input", value: newEventTitle, onChange: (e) => setNewEventTitle(e.target.value), placeholder: "e.g. Tuesday Practice"  ,} )
+                , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventTitle, onChange: (e) => setNewEventTitle(e.target.value), placeholder: "e.g. Tuesday Practice"  ,} )
               )
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Type")
                 , React.createElement('div', { className: "chip-row",}
                   , ["practice", "game", "other"].map((t) => (
-                    React.createElement('button', { key: t, className: `chip ${newEventType === t ? "active" : ""}`, onClick: () => setNewEventType(t),}, t[0].toUpperCase() + t.slice(1))
+                    React.createElement('button', { key: t, className: `chip ${newEventType === t ? "active" : ""}`, disabled:eventWriting, onClick: () => setNewEventType(t),}, t[0].toUpperCase() + t.slice(1))
                   ))
                 )
               )
               , React.createElement('div', { style: { display: "flex", gap: 8, flexWrap: "wrap" },}
                 , React.createElement('div', { className: "field", style: { flex: 1, minWidth: 130 },}
                   , React.createElement('label', { className: "field-label",}, "Date")
-                  , React.createElement('input', { className: "text-input", type: "date", value: newEventDate, onChange: (e) => setNewEventDate(e.target.value),} )
+                  , React.createElement('input', { className: "text-input", type: "date", disabled:eventWriting, value: newEventDate, onChange: (e) => setNewEventDate(e.target.value),} )
                 )
                 , React.createElement('div', { className: "field", style: { flex: 1, minWidth: 110 },}
                   , React.createElement('label', { className: "field-label",}, "Time")
-                  , React.createElement('input', { className: "text-input", type: "time", value: newEventTime, onChange: (e) => setNewEventTime(e.target.value),} )
+                  , React.createElement('input', { className: "text-input", type: "time", disabled:eventWriting, value: newEventTime, onChange: (e) => setNewEventTime(e.target.value),} )
                 )
               )
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Location (optional)" )
-                , React.createElement('input', { className: "text-input", value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
+                , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
               )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy, onClick: createEvent,}, busy ? "Creating…" : "Create Event")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||eventWriting||scheduleHere==="loading"||scheduleHere==="denied", onClick: createEvent,}, eventWriting ? "Creating…" : "Create Event")
             )
           )
 
