@@ -5347,6 +5347,7 @@ function ScopedGameStats({teamId,teamName,userId}) {
     hasVerified&&React.createElement('div',{hidden:authority!=="ok",style:authority!=="ok"?{display:"none"}:undefined},React.createElement(GameStatsTool,{teamId,teamName,userId})));
 }
 const reviewPendingGameEdits=new Map();
+const reviewPendingNewGames=new Map();
 function GameStatsTool({ teamId, teamName, userId }) {
   const [roster, setRoster] = useState([]);
   const [listStatus,setListStatus]=useState({categories:"checking",roster:"checking",games:"checking"});
@@ -5474,22 +5475,93 @@ function GameStatsTool({ teamId, teamName, userId }) {
   }, [teamId,userId]);
   useEffect(() => { loadGames(); }, [loadGames]);
 
-  const createGame = async () => {
-    if(editGate.current||writeRef.current.busy)return;
-    editGate.current=true;
+
+  // One client-generated game ID per deliberate creation. The existing server uniqueness
+  // and explicit-id INSERT permission must be verified before release; no new DB changes here.
+  const gameCreateKey=JSON.stringify([teamId,userId]);
+  const gameCreateDraftRef=useRef({opponent:newOpponent,date:newGameDate});
+  gameCreateDraftRef.current={opponent:newOpponent,date:newGameDate};
+  const [gameCreateState,setGameCreateState]=useState({status:reviewPendingNewGames.has(gameCreateKey)?"held":"idle",message:reviewPendingNewGames.has(gameCreateKey)?"A previous game addition is not confirmed. Check the saved game.":""});
+  const gameCreatePending=reviewPendingNewGames.get(gameCreateKey);
+  const gameCreateValidDate=d=>{
+    if(typeof d!=="string"||!/^\d{4}-\d{2}-\d{2}$/.test(d))return false;
+    const t=Date.parse(d+"T00:00:00Z");
+    return Number.isFinite(t)&&new Date(t).toISOString().slice(0,10)===d;
+  };
+  const gameCreateLive=v=>alive.current&&visitRef.current===v;
+  const gameCreateMatch=(row,op)=>!!row&&row.id===op.payload.id&&row.team_id===op.payload.team_id&&row.created_by===op.payload.created_by&&row.opponent_name===op.payload.opponent_name&&row.game_date===op.payload.game_date;
+  const gameCreateRead=async(op,v)=>{
+    if(!gameCreateLive(v)||await confirmCoach(teamId,userId)!==true||!gameCreateLive(v))throw Error("Current access unavailable");
+    const r=await sb.from("games").select("*",{count:"exact"}).eq("team_id",teamId).eq("id",op.payload.id);
+    if(!gameCreateLive(v)||await confirmCoach(teamId,userId)!==true||!gameCreateLive(v))throw Error("Current access unavailable");
+    if(r?.error||!Array.isArray(r.data)||r.count!==r.data.length||r.data.length>1)throw Error("Game unavailable");
+    if(r.data.length===0)return null;
+    if(!gameCreateMatch(r.data[0],op))throw Error("Game identity or details did not match");
+    return r.data[0];
+  };
+  const gameCreateFinish=(op,row,v)=>{
+    if(!gameCreateLive(v)||reviewPendingNewGames.get(gameCreateKey)!==op||!gameCreateMatch(row,op))return false;
+    reviewPendingNewGames.delete(gameCreateKey);
+    // Merge exactly the verified new row without dropping prior visible history.
+    // If it is outside the recent 20, keep this explicitly requested record visible.
+    setGames(before=>[row,...before.filter(g=>g.id!==row.id)].sort((a,b)=>b.game_date.localeCompare(a.game_date)));
+    const currentDraft=gameCreateDraftRef.current;
+    if(currentDraft.opponent===op.rawDraft.opponent&&currentDraft.date===op.rawDraft.date)setNewOpponent("");
+    setActiveGameId(row.id);
+    setGameCreateState({status:"idle",message:"Game saved and confirmed."});
+    return true;
+  };
+  const gameCreateHold=message=>{
+    if(alive.current)setGameCreateState({status:"held",message:message||"The game addition is not confirmed. Check the saved game; no retry was sent."});
+  };
+  const gameCreateSend=async(op,v,retry=false)=>{
+    if(editGate.current||writeRef.current.busy||op.busy||reviewPendingNewGames.get(gameCreateKey)!==op||!gameCreateLive(v))return;
+    editGate.current=true;op.busy=true;
+    setBusy(true);setGameCreateState({status:"saving",message:""});
     try{
-      if(!await currentCoachForEdit())return;
-    setBusy(true);
-    try {
-      const { data, error } = await sb.from("games").insert({ team_id: teamId, opponent_name: newOpponent.trim() || null, game_date: newGameDate, created_by: userId }).select().single();
-      if (error) throw error;
-      setNewOpponent("");
-      await loadGames();
-      setActiveGameId(data.id);
-    } catch (ex) {
-      alert(ex.message || "Could not create game.");
-    } finally { setBusy(false); }
-    }finally{editGate.current=false;}
+      if(await currentCoachForEdit()!==true||!gameCreateLive(v))throw Error("Access unavailable");
+      if(retry){
+        const existing=await gameCreateRead(op,v);
+        if(existing){gameCreateFinish(op,existing,v);return;}
+      }
+      if(!gameCreateLive(v)||await confirmCoach(teamId,userId)!==true||!gameCreateLive(v))throw Error("Access unavailable");
+      const r=await sb.from("games").insert(op.payload).select("*");
+      if(!gameCreateLive(v)||r?.error||!Array.isArray(r.data)||r.data.length!==1||!gameCreateMatch(r.data[0],op))throw Error("Game receipt unavailable");
+      const row=await gameCreateRead(op,v);
+      if(!row||!gameCreateFinish(op,row,v))throw Error("Game not confirmed");
+    }catch(e){gameCreateHold();}
+    finally{
+      op.busy=false;editGate.current=false;
+      if(alive.current)setBusy(false);
+    }
+  };
+  const createGame=()=>{
+    const v=visit;
+    if(editGate.current||writeRef.current.busy||reviewPendingNewGames.has(gameCreateKey)||!gameCreateLive(v)||!listReady)return;
+    const rawDraft={...gameCreateDraftRef.current};
+    if(!gameCreateValidDate(rawDraft.date)){setGameCreateState({status:"idle",message:"Choose a valid game date."});return;}
+    let id;try{id=newRowId();}catch(e){setGameCreateState({status:"idle",message:"A safe game identifier could not be created. Nothing was sent."});return;}
+    const op={busy:false,rawDraft,payload:{id,team_id:teamId,opponent_name:rawDraft.opponent.trim()||null,game_date:rawDraft.date,created_by:userId}};
+    reviewPendingNewGames.set(gameCreateKey,op);
+    gameCreateSend(op,v,false);
+  };
+  const checkNewGame=async()=>{
+    const op=reviewPendingNewGames.get(gameCreateKey),v=visit;
+    if(!op||!gameCreateLive(v)||editGate.current||writeRef.current.busy)return;
+    if(op.busy){gameCreateHold("A previous addition is still settling; check again. No retry was sent.");return;}
+    editGate.current=true;op.busy=true;setGameCreateState({status:"checking",message:"Checking the saved game…"});
+    try{
+      const row=await gameCreateRead(op,v);
+      if(!gameCreateLive(v)){gameCreateHold("The game selection changed. Check the saved new game again.");return;}
+      if(row){gameCreateFinish(op,row,v);return;}
+      setGameCreateState({status:"absent",message:"This game was not found under its original identifier. You can retry that same game; no new identifier will be used."});
+    }catch(e){gameCreateHold("The saved game could not be verified. No retry was sent.");}
+    finally{op.busy=false;editGate.current=false;}
+  };
+  const retryNewGame=()=>{
+    const op=reviewPendingNewGames.get(gameCreateKey),v=visit;
+    if(!op||op.busy||gameCreateState.status!=="absent"||!gameCreateLive(v))return;
+    gameCreateSend(op,v,true);
   };
 
   const loadGamePlayers = useCallback(async () => {
@@ -5859,8 +5931,13 @@ function GameStatsTool({ teamId, teamName, userId }) {
         , React.createElement('div', { style: { display: "flex", gap: 8, flexWrap: "wrap" },}
           , React.createElement('input', { className: "text-input", style: { flex: 1, minWidth: 140 }, value: newOpponent, onChange: (e) => setNewOpponent(e.target.value), placeholder: "Opponent name (optional)"  ,} )
           , React.createElement('input', { className: "text-input", style: { width: 150 }, type: "date", value: newGameDate, onChange: (e) => setNewGameDate(e.target.value),} )
-          , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy, onClick: createGame,}, "+ New Game"  )
+          , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||!!gameCreatePending||pendingCount>0, onClick: createGame,}, "+ New Game"  )
         )
+
+        , gameCreateState.message&&React.createElement('div',{className:"lock-note",role:"status",style:{marginTop:8}},gameCreateState.message)
+        , gameCreatePending&&gameCreateState.status!=="saving"&&React.createElement('div',{style:{display:"flex",gap:8,flexWrap:"wrap",marginTop:8}},
+          React.createElement('button',{className:"small-btn",style:{minHeight:44},disabled:gameCreateState.status==="checking",onClick:checkNewGame},"Check saved new game"),
+          gameCreateState.status==="absent"&&React.createElement('button',{className:"small-btn add",style:{minHeight:44},onClick:retryNewGame},"Retry same game"))
       )
 
       , activeGame && (
