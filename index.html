@@ -2105,7 +2105,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
     setTeamsLoaded(false);
     const { data, error } = await sb
       .from("team_members")
-      .select("role, player_name, team:teams(id, name, sport, season, invite_code, calendar_token, created_by)")
+      .select(CALENDAR_FEED_LIVE ? "role, player_name, team:teams(id, name, sport, season, invite_code, calendar_token, created_by)" : "role, player_name, team:teams(id, name, sport, season, invite_code, created_by)")
       .eq("user_id", userId);
     if (!error && data) {
       const rows = data.filter((r) => r.team).map((r) => ({ team: r.team, role: r.role, playerName: r.player_name }));
@@ -2615,6 +2615,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
   };
 
   const regenerateCalendarToken = async () => {
+    if (!CALENDAR_FEED_LIVE) return;
     setBusy(true);
     try {
       const bytes = crypto.getRandomValues(new Uint8Array(16));
@@ -2905,7 +2906,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
                 , React.createElement('div', null, React.createElement('div', { className: "player-stat-num",}, kid.badges.length), React.createElement('div', { className: "player-stat-label",}, "Badges"))
               )
               , kid.currentGoal && React.createElement('div', { className: "lock-note", style: { marginTop: 12 },}, "Current goal: \""  , kid.currentGoal, "\"")
-              , kid.myVideos.length > 0 && (
+              , PILOT_VIDEO_SUBMISSIONS_ENABLED && kid.myVideos.length > 0 && (
                 React.createElement('div', { style: { marginTop: 12 },}
                   , React.createElement('label', { className: "field-label",}, "Videos Sent To Coach Wayne"    )
                   , kid.myVideos.map((v) => (
@@ -5946,6 +5947,9 @@ function ConfirmEmailRow({ email, player, onAnswer }) {
 
 // The calendar feed function isn't deployed, so its links don't work. Turn on once it is.
 const CALENDAR_FEED_LIVE = false;
+// Pilot excludes new video submission/review and destructive profile deletion.
+// Historical submission IDs still count toward existing earned badges.
+const PILOT_VIDEO_SUBMISSIONS_ENABLED = false;
 
 // A random UUID. crypto.randomUUID isn't available on iPhones before iOS 15.4.
 function newRowId() {
@@ -6935,8 +6939,14 @@ if (status !== "pending") {
     load("profile", [read(pKey("player-profile"), isObject, null)],
       (r) => setProfile(r.found ? { ...blank, ...r.value } : { ...blank, parentEmail: "" }));
     load("playerTabOrder", [read(pKey("player-tab-order"), orNull(isList), null)], (r) => setPlayerTabOrder(r.value));
-    load("submissions", [read(pKey("my-submission-ids"), isList, []), read("video-submissions", isList, [], true)],
-      (ids, subs) => { setMySubmissionIds(ids.value); setVideoSubmissions(subs.value); });
+    if (PILOT_VIDEO_SUBMISSIONS_ENABLED) {
+      load("submissions", [read(pKey("my-submission-ids"), isList, []), read("video-submissions", isList, [], true)],
+        (ids, subs) => { setMySubmissionIds(ids.value); setVideoSubmissions(subs.value); });
+    } else {
+      // Keep training/badge history. Do not fetch the shared video collection.
+      load("submissions", [read(pKey("my-submission-ids"), isList, [])],
+        (ids) => { setMySubmissionIds(ids.value); setVideoSubmissions([]); });
+    }
   }, [activeProfileId, pKey, playerLoadTry]);
 
   const switchProfile = async (id) => {
@@ -6946,23 +6956,11 @@ if (status !== "pending") {
 
   const [confirmDeleteProfileId, setConfirmDeleteProfileId] = useState(null);
   const [showProfileMenu, setShowProfileMenu] = useState(false);
+  const [profileDeleteWarning, setProfileDeleteWarning] = useState("");
   const deleteProfile = async (id) => {
-    if (deviceProfiles.length <= 1) { setConfirmDeleteProfileId(null); return; }
-    const next = deviceProfiles.filter((p) => p.id !== id);
-    const newActiveId = activeProfileId === id ? next[0].id : activeProfileId;
-    setDeviceProfiles(next);
-    setActiveProfileId(newActiveId);
+    if (id !== activeProfileId) return;
     setConfirmDeleteProfileId(null);
-    try { await window.storage.set("device-profiles", JSON.stringify({ profiles: next, activeId: newActiveId })); } catch (e68) {}
-    const suffix = id === "default" ? "" : `:${id}`;
-    const keysToDelete = [
-      "player-profile", "completion-log", "personal-goal", "goal-history", "my-submission-ids",
-      "player-tab-order", "device-avatar-color",
-    ].map((base) => `${base}${suffix}`);
-    for (const k of keysToDelete) {
-      try { await window.storage.delete(k); } catch (e69) {}
-    }
-    setShareCheck((n) => n + 1);
+    setProfileDeleteWarning("Profile deletion is paused during the pilot. No data was deleted.");
   };
 
   const addProfile = async () => {
@@ -7235,12 +7233,14 @@ if (status !== "pending") {
     reader.onerror = () => { if (!current()) return; setPhotoUploadError("Couldn't read that file."); setPhotoUploading(false); };
     reader.readAsDataURL(file);
   };
-  const persistMySubmissionIds = (next) => savePlayerData("submissions", "my-submission-ids", next, setMySubmissionIds);
+  const persistMySubmissionIds = (next) => PILOT_VIDEO_SUBMISSIONS_ENABLED ? savePlayerData("submissions", "my-submission-ids", next, setMySubmissionIds) : false;
   const persistVideoSubmissions = async (next) => {
+    if (!PILOT_VIDEO_SUBMISSIONS_ENABLED) return false;
     setVideoSubmissions(next);
     return saveAndConfirm("video-submissions", next, true);
   };
   const submitVideoForReview = async () => {
+    if (!PILOT_VIDEO_SUBMISSIONS_ENABLED) { setError("Video submissions are paused during the pilot."); return; }
     if (videoMode === "link" && !submitForm.videoUrl.trim()) { setError("Paste a video link first."); return; }
     if (videoMode === "upload" && !uploadFile) { setError("Record or choose a video first."); return; }
     if (!profile.name.trim()) { setError("Add your name in your profile first, so Coach Wayne knows whose video this is."); return; }
@@ -7278,12 +7278,14 @@ if (status !== "pending") {
     setSubmitSent(true);
   };
   const deleteSubmission = async (sub) => {
+    if (!PILOT_VIDEO_SUBMISSIONS_ENABLED) return;
     if (sub.storagePath) {
       try { await sb.storage.from("video-submissions").remove([sub.storagePath]); } catch (e87) {}
     }
     persistVideoSubmissions(videoSubmissions.filter((s) => s.id !== sub.id));
   };
   const updateSubmissionFeedback = (id, feedbackText) => {
+    if (!PILOT_VIDEO_SUBMISSIONS_ENABLED) return;
     persistVideoSubmissions(videoSubmissions.map((s) => (s.id === id ? { ...s, feedback: feedbackText, feedbackAt: new Date().toISOString() } : s)));
   };
 
@@ -7582,7 +7584,7 @@ if (status !== "pending") {
     // Share only when every part is confirmed to belong to this player.
     if (!["profile", "log", "goal", "submissions"].every(isConfirmed)) return;
     const recentSessions = completionLog.slice(-7).reverse();
-    const myVideos = mySubmissionIds
+    const myVideos = !PILOT_VIDEO_SUBMISSIONS_ENABLED ? [] : mySubmissionIds
       .map((id) => videoSubmissions.find((s) => s.id === id))
       .filter(Boolean)
       .slice(0, 5);
@@ -7597,7 +7599,7 @@ if (status !== "pending") {
     };
     const gen = playerScope.gen;
     const current = () => turn === shareTurn.current && gen === playerLoadGen.current && turnShown === saveTurn.current;
-    const parts = [[pKey("player-profile")], [pKey("completion-log")], [pKey("personal-goal")], [pKey("goal-history")], [pKey("my-submission-ids")], ["video-submissions", true]];
+    const parts = [[pKey("player-profile")], [pKey("completion-log")], [pKey("personal-goal")], [pKey("goal-history")], [pKey("my-submission-ids")], ...(PILOT_VIDEO_SUBMISSIONS_ENABLED ? [["video-submissions", true]] : [])];
     const sameCode = (code) => String(code || "").trim().toUpperCase() === profile.parentCode.trim().toUpperCase();
     // Safe to share only if storage holds exactly what this snapshot was built from, and no other
     // player on this device has this parent code. If either can't be checked, don't share.
@@ -11416,13 +11418,14 @@ if (status !== "pending") {
                       ))
                     )
                   )
+                  , profileDeleteWarning && React.createElement('div', { role: "status", className: "lock-note", style: { margin: "8px 0" },}, profileDeleteWarning)
                   , confirmDeleteProfileId !== null && confirmDeleteProfileId === activeProfileId ? (
                     React.createElement('div', { className: "delete-profile-warning",}
-                      , React.createElement('div', { className: "lock-note", style: { color: "#E0776A", marginBottom: 10 },}, "This will permanently delete "
-                            , React.createElement('b', null, profile.name || "this player"), "'s profile — their stats, badges, saved plans, and logged minutes all go with it. This can't be undone. Are you sure you'd still like to delete it?"
+                      , React.createElement('div', { className: "lock-note", style: { color: "#E0776A", marginBottom: 10 },}, "Permanent deletion for "
+                            , React.createElement('b', null, profile.name || "this player"), " is paused during the pilot. Nothing will be deleted."
                       )
                       , React.createElement('div', { style: { display: "flex", gap: 8 },}
-                        , React.createElement('button', { className: "small-btn danger" , onClick: () => deleteProfile(activeProfileId),}, "Yes, Delete Permanently"  )
+                        , React.createElement('button', { className: "small-btn danger" , onClick: () => deleteProfile(activeProfileId),}, "Continue"  )
                         , React.createElement('button', { className: "small-btn", onClick: () => setConfirmDeleteProfileId(null),}, "Cancel")
                       )
                     )
@@ -11760,6 +11763,7 @@ if (status !== "pending") {
         )
 
         , tab === "videos" && (
+          !PILOT_VIDEO_SUBMISSIONS_ENABLED ? React.createElement('div',{className:"card"}, React.createElement('div',{className:"field-label"},"Video submissions"),React.createElement('div',{className:"lock-note",role:"status"},"Video submissions are paused during the pilot. Existing training and badge history remains saved.")) :
           !profileLoaded || !submissionsLoaded ? (
             React.createElement('div', { className: "card loading-row" ,}, "LOADING…")
           ) : profileUnreadable ? (
@@ -11850,6 +11854,7 @@ if (status !== "pending") {
 
 
         , tab === "videoreviews" && canCoach && (
+          !PILOT_VIDEO_SUBMISSIONS_ENABLED ? React.createElement('div',{className:"card"},React.createElement('div',{className:"field-label"},"Video reviews"),React.createElement('div',{className:"lock-note",role:"status"},"Video reviews are paused during the pilot.")) :
           React.createElement('div', { className: "card",}
             , videoSubmissions.length === 0 ? (
               React.createElement('div', { className: "empty-state",}, "No video submissions yet."   )
