@@ -2143,6 +2143,20 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const scheduleVisit = useRef({ scope: null, n: 0 }); // a new number every time any of them changes, even A to B to A
   if (scheduleVisit.current.scope !== scheduleScope) scheduleVisit.current = { scope: scheduleScope, n: scheduleVisit.current.n + 1 };
   const visit = scheduleVisit.current.n;
+  const [eventFormVisit,setEventFormVisit]=useState(visit);
+  const [eventWriting,setEventWriting]=useState(false);
+  const eventWriter=useRef(null);
+  // The form belongs to the same account, team and role as its first input.
+  // Same-visit refresh preserves input; a new visit discards it before paint.
+  React.useLayoutEffect(()=>{
+    setEventFormVisit(visit);
+    setShowNewEvent(false);setShowBulkEvents(false);
+    setNewEventTitle("");setNewEventType("practice");setNewEventDate("");setNewEventTime("");setNewEventLocation("");
+    setBulkEventsText("");setBulkEventsErrors([]);
+    setEventWriting(false);
+    eventWriter.current=null;
+  },[visit]);
+  const currentEventForm=eventFormVisit===visit&&activeTeam?.role==="coach";
   useEffect(() => () => { scheduleVisit.current = { scope: null, n: scheduleVisit.current.n + 1 }; }, []);
   const loadEvents = useCallback(async () => {
     if (visit !== scheduleVisit.current.n) return; // an old copy of this function, from an earlier visit
@@ -2250,23 +2264,26 @@ function GroupsHub({ session, onSignOut, initialView }) {
   const eventProblem = (r) => (r.result === "unknown" ? "We couldn't confirm whether that saved. Check your connection, then tap the button again. It won't be added twice." : r.message || "That didn't save. Please try again.");
 
   const createEvent = async () => {
+    if(!currentEventForm||(scheduleHere==="loading"||scheduleHere==="denied")||visit!==scheduleVisit.current.n||eventWriter.current!==null)return;
     if (!newEventTitle.trim() || !newEventDate || !newEventTime || !activeTeamId) return;
-    setBusy(true);
+    const operation={visit};eventWriter.current=operation;setEventWriting(true);
     try {
       const startTime = new Date(`${newEventDate}T${newEventTime}`).toISOString();
       const saved = await saveEvents([{
         team_id: activeTeamId, title: newEventTitle.trim(), event_type: newEventType,
         start_time: startTime, location: newEventLocation.trim() || null, created_by: userId,
       }]);
+      if(visit!==scheduleVisit.current.n||eventWriter.current!==operation)return;
       if (saved.result !== "saved") { alert(eventProblem(saved)); return; }
       setNewEventTitle(""); setNewEventLocation(""); setNewEventDate(""); setNewEventTime(""); setShowNewEvent(false);
       await latestLoadEvents.current();
     } catch (ex) {
-      alert(ex.message || "Could not create event.");
-    } finally { setBusy(false); }
+      if(visit===scheduleVisit.current.n&&eventWriter.current===operation)alert(ex.message || "Could not create event.");
+    } finally {if(visit===scheduleVisit.current.n&&eventWriter.current===operation){eventWriter.current=null;setEventWriting(false);}}
   };
 
   const importBulkEvents = async () => {
+    if(!currentEventForm||(scheduleHere==="loading"||scheduleHere==="denied")||visit!==scheduleVisit.current.n||eventWriter.current!==null)return;
     const lines = bulkEventsText.split("\n").map((l) => l.trim()).filter(Boolean);
     if (lines.length === 0) return;
     const validTypes = ["practice", "game", "other"];
@@ -2292,16 +2309,17 @@ function GroupsHub({ session, onSignOut, initialView }) {
     });
     setBulkEventsErrors(errors);
     if (rows.length === 0) return;
-    setBusy(true);
+    const operation={visit};eventWriter.current=operation;setEventWriting(true);
     try {
       const saved = await saveEvents(rows);
+      if(visit!==scheduleVisit.current.n||eventWriter.current!==operation)return;
       if (saved.result !== "saved") { alert(eventProblem(saved)); return; }
       setBulkEventsText(unread.join("\n")); // keep only the lines that still need fixing
       if (errors.length === 0) setShowBulkEvents(false);
       await latestLoadEvents.current();
     } catch (ex) {
-      alert(ex.message || "Could not import events.");
-    } finally { setBusy(false); }
+      if(visit===scheduleVisit.current.n&&eventWriter.current===operation)alert(ex.message || "Could not import events.");
+    } finally {if(visit===scheduleVisit.current.n&&eventWriter.current===operation){eventWriter.current=null;setEventWriting(false);}}
   };
 
   const deleteEvent = async (eventId) => {
@@ -3134,28 +3152,28 @@ function GroupsHub({ session, onSignOut, initialView }) {
             , React.createElement('div', { className: "field-label", style: { marginBottom: 0 },}, "Upcoming Events" )
             , _optionalChain([activeTeam, 'optionalAccess', _36 => _36.role]) === "coach" && (
               React.createElement('div', { style: { display: "flex", gap: 8 },}
-                , React.createElement('button', { className: "small-btn add" , onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
-                , React.createElement('button', { className: "small-btn add" , onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting, onClick: () => { setShowNewEvent((s) => !s); setShowBulkEvents(false); },}, showNewEvent ? "Cancel" : "+ New Event")
+                , React.createElement('button', { className: "small-btn add" , disabled: !currentEventForm||scheduleHere==="loading"||scheduleHere==="denied"||eventWriting, onClick: () => { setShowBulkEvents((s) => !s); setShowNewEvent(false); },}, showBulkEvents ? "Cancel" : "Bulk Add")
               )
             )
           )
 
-          , showBulkEvents && (
+          , currentEventForm && scheduleHere!=="denied" && showBulkEvents && (
             React.createElement('div', { className: "new-group-form", style: { marginTop: 12 },}
               , React.createElement('div', { className: "lock-note", style: { marginBottom: 8 },}, "One event per line: "
                     , React.createElement('b', null, "Title | Type | Date | Time | Location"        ), " — Type is practice, game, or other. Location is optional."
                 , React.createElement('br', null ), "Example: " , React.createElement('span', { style: { fontFamily: "monospace" },}, "vs Eagles | game | 2026-08-15 | 10:00 | Lincoln Gym"          )
               )
-              , React.createElement('textarea', { className: "text-input", style: { minHeight: 110, fontFamily: "monospace", fontSize: 12 }, value: bulkEventsText, onChange: (e) => setBulkEventsText(e.target.value), placeholder: "vs Eagles | game | 2026-08-15 | 10:00 | Lincoln Gym\nTuesday Practice | practice | 2026-08-18 | 18:00 | Home Court",} )
+              , React.createElement('textarea', { className: "text-input", style: { minHeight: 110, fontFamily: "monospace", fontSize: 12 }, disabled:eventWriting, value: bulkEventsText, onChange: (e) => setBulkEventsText(e.target.value), placeholder: "vs Eagles | game | 2026-08-15 | 10:00 | Lincoln Gym\nTuesday Practice | practice | 2026-08-18 | 18:00 | Home Court",} )
               , bulkEventsErrors.length > 0 && (
                 React.createElement('div', { className: "error-text",}
                   , bulkEventsErrors.map((e, i) => React.createElement('div', { key: i,}, e))
                 )
               )
-              , React.createElement('button', { className: "generate-btn", disabled: busy, onClick: importBulkEvents,}, busy ? "Importing…" : "Import Events")
+              , React.createElement('button', { className: "generate-btn", disabled: busy||eventWriting||scheduleHere==="loading"||scheduleHere==="denied", onClick: importBulkEvents,}, eventWriting ? "Importing…" : "Import Events")
             )
           )
-          , showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
+          , currentEventForm && scheduleHere!=="denied" && showBulkEvents && _optionalChain([activeTeam, 'optionalAccess', _38b => _38b.role]) === "coach" && (
             React.createElement(CalendarUpload, { key: `${scheduleScope}:${visit}`, events: upcomingEvents, store: `calendar-imports:${userId}:${activeTeamId}`, disabled: busy || scheduleHere !== "ok",
               onRefresh: async () => {
                 const since = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString();
@@ -3174,35 +3192,35 @@ function GroupsHub({ session, onSignOut, initialView }) {
               },} )
           )
 
-          , showNewEvent && (
+          , currentEventForm && scheduleHere!=="denied" && showNewEvent && (
             React.createElement('div', { className: "new-group-form", style: { marginTop: 12 },}
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Title")
-                , React.createElement('input', { className: "text-input", value: newEventTitle, onChange: (e) => setNewEventTitle(e.target.value), placeholder: "e.g. Tuesday Practice"  ,} )
+                , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventTitle, onChange: (e) => setNewEventTitle(e.target.value), placeholder: "e.g. Tuesday Practice"  ,} )
               )
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Type")
                 , React.createElement('div', { className: "chip-row",}
                   , ["practice", "game", "other"].map((t) => (
-                    React.createElement('button', { key: t, className: `chip ${newEventType === t ? "active" : ""}`, onClick: () => setNewEventType(t),}, t[0].toUpperCase() + t.slice(1))
+                    React.createElement('button', { key: t, className: `chip ${newEventType === t ? "active" : ""}`, disabled:eventWriting, onClick: () => setNewEventType(t),}, t[0].toUpperCase() + t.slice(1))
                   ))
                 )
               )
               , React.createElement('div', { style: { display: "flex", gap: 8, flexWrap: "wrap" },}
                 , React.createElement('div', { className: "field", style: { flex: 1, minWidth: 130 },}
                   , React.createElement('label', { className: "field-label",}, "Date")
-                  , React.createElement('input', { className: "text-input", type: "date", value: newEventDate, onChange: (e) => setNewEventDate(e.target.value),} )
+                  , React.createElement('input', { className: "text-input", type: "date", disabled:eventWriting, value: newEventDate, onChange: (e) => setNewEventDate(e.target.value),} )
                 )
                 , React.createElement('div', { className: "field", style: { flex: 1, minWidth: 110 },}
                   , React.createElement('label', { className: "field-label",}, "Time")
-                  , React.createElement('input', { className: "text-input", type: "time", value: newEventTime, onChange: (e) => setNewEventTime(e.target.value),} )
+                  , React.createElement('input', { className: "text-input", type: "time", disabled:eventWriting, value: newEventTime, onChange: (e) => setNewEventTime(e.target.value),} )
                 )
               )
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Location (optional)" )
-                , React.createElement('input', { className: "text-input", value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
+                , React.createElement('input', { className: "text-input", disabled:eventWriting, value: newEventLocation, onChange: (e) => setNewEventLocation(e.target.value), placeholder: "e.g. Lincoln Gym"  ,} )
               )
-              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy, onClick: createEvent,}, busy ? "Creating…" : "Create Event")
+              , React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 0 }, disabled: busy||eventWriting||scheduleHere==="loading"||scheduleHere==="denied", onClick: createEvent,}, eventWriting ? "Creating…" : "Create Event")
             )
           )
 
@@ -6572,9 +6590,22 @@ function App() {
   // re-fire because the boolean value wouldn't actually change.
   const [joinRequestsScrollTrigger, setJoinRequestsScrollTrigger] = useState(0);
   const [pendingJoinRequests, setPendingJoinRequests] = useState([]);
-  const [coachHqStats, setCoachHqStats] = useState({ loaded: false, activePlayers: 0, nextPractice: null, teamMessages: 0, pendingRequests: 0 });
-  const [coachToolStats, setCoachToolStats] = useState({ loaded: false, savedPlays: 0, gamesLogged: 0, wins: 0, losses: 0, notes: 0, brackets: 0 });
-  const [coachDashboard, setCoachDashboard] = useState({ loaded: false, todayEvents: [], todayEventsTotal: 0, upcomingEvents: [], recentActivity: [], recentMessages: [], streakHighlights: [], attentionPlayers: [], huddleSchedule: null, huddleUnread: null });
+  const emptyCoachHqStats = { loaded: false, activePlayers: 0, nextPractice: null, teamMessages: 0, pendingRequests: 0 };
+  const emptyCoachToolStats = { loaded: false, savedPlays: 0, gamesLogged: 0, wins: 0, losses: 0, notes: 0, brackets: 0 };
+  const emptyCoachDashboard = { loaded: false, todayEvents: [], todayEventsTotal: 0, upcomingEvents: [], recentActivity: [], recentMessages: [], streakHighlights: [], attentionPlayers: [], huddleSchedule: null, huddleUnread: null };
+  const [hqSnapshot, setHqSnapshot] = useState(null);
+  const [hqRetry, setHqRetry] = useState(0);
+  const [hqFailure, setHqFailure] = useState(null);
+  const hqScope = section === "coach" && gSession && activeCoachTeamId &&
+    myTeams.some(t => t.id === activeCoachTeamId && t.role === "coach")
+    ? JSON.stringify([gSession.user.id, activeCoachTeamId, hqRetry]) : null;
+  const hqVisit = useRef({ scope: null, generation: 0 });
+  if (hqVisit.current.scope !== hqScope) hqVisit.current = { scope: hqScope, generation: hqVisit.current.generation + 1 };
+  const hqVisible = hqScope && hqSnapshot && hqSnapshot.scope === hqScope && hqSnapshot.generation === hqVisit.current.generation;
+  const hqUnavailable = hqScope && hqFailure === hqVisit.current;
+  const coachHqStats = hqVisible ? hqSnapshot.stats : emptyCoachHqStats;
+  const coachToolStats = hqVisible ? hqSnapshot.tools : emptyCoachToolStats;
+  const coachDashboard = hqVisible ? hqSnapshot.dashboard : emptyCoachDashboard;
   const [joinRequestsLoading, setJoinRequestsLoading] = useState(false);
   const joinRequestsTurn = useRef(0); // only the newest read may show its result
   const [joinRequestsFor, setJoinRequestsFor] = useState(null); // the account and team the list on screen belongs to
@@ -6705,10 +6736,19 @@ if (status !== "pending") {
 
   const canCoach = isAdmin || isTeamCoach || userRole === "coach"; // site owner, a real team's coach, OR a coach who hasn't created/joined a team yet
   useEffect(() => {
-    if (section !== "coach" || !canCoach || !activeCoachTeamId || !supabaseReady) return;
+    if (!hqScope || !supabaseReady) return;
+    const visit = hqVisit.current;
+    const userId = gSession.user.id;
+    const current = () => !cancelled && hqVisit.current === visit;
     let cancelled = false;
     (async () => {
+      let committed = false;
       try {
+        if (await confirmCoach(activeCoachTeamId, userId) !== true || !current()) return;
+        const safe = async query => { try { const result = await query; return result && !result.error ? result : null; } catch (_) { return null; } };
+        const rows = result => Array.isArray(result?.data) ? result.data : null;
+        const count = result => Number.isSafeInteger(result?.count) && result.count >= 0 ? result.count : null;
+        const eventRows = result => { const data = rows(result); return data && data.every(r => r && typeof r.title === "string" && Number.isFinite(new Date(r.start_time).getTime())) ? data : null; };
         const todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
         const todayEnd = new Date(); todayEnd.setHours(23, 59, 59, 999);
         const [rosterRes, eventRes, reqRes, chanRes, playsRes, gamesRes, notesRes, bracketsRes, todayRes, upcomingRes, recentNotesRes, recentPlaysRes, streakRes] = await Promise.all([
@@ -6725,29 +6765,40 @@ if (status !== "pending") {
           sb.from("practice_notes").select("notes, day_label, created_at").eq("team_id", activeCoachTeamId).order("created_at", { ascending: false }).limit(3),
           sb.from("team_plays").select("name, created_at").eq("team_id", activeCoachTeamId).order("created_at", { ascending: false }).limit(3),
           sb.from("team_members").select("player_name, training_streak, total_minutes, stats_synced_at, profiles(full_name)").eq("team_id", activeCoachTeamId).eq("role", "parent").order("training_streak", { ascending: false }),
-        ]);
-        let teamMessages = 0;
+        ].map(safe));
+        if (!current()) return;
+        const channelRows = rows(chanRes);
+        const channelsKnown = channelRows !== null && channelRows.every(c => c && typeof c.id === "string") && new Set(channelRows.map(c=>c.id)).size === channelRows.length;
+        const upcomingRows = eventRows(upcomingRes);
+        const nextRows = eventRows(eventRes);
+        const todayRows = eventRows(todayRes);
+        const todayCount = count(todayRes);
+        const todayKnown = todayRows !== null && todayCount !== null && todayCount >= todayRows.length && todayRows.length === Math.min(5,todayCount);
+        let scheduleKnown = upcomingRows !== null;
+        let teamMessages = channelsKnown && channelRows.length === 0 ? 0 : null;
         let recentMessages = [];
-        const chanIds = (chanRes.data || []).map((c) => c.id);
+        const chanIds = channelsKnown ? channelRows.map(c=>c.id) : [];
         if (chanIds.length) {
           const weekAgo = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-          const { count } = await sb.from("messages").select("id", { count: "exact", head: true }).in("channel_id", chanIds).gte("created_at", weekAgo);
-          teamMessages = count || 0;
-          const { data: msgRows } = await sb.from("messages").select("body, created_at, channel_id, sender_id, profiles(full_name)").in("channel_id", chanIds).order("created_at", { ascending: false }).limit(4);
+          const messageResult = await safe(sb.from("messages").select("id", { count: "exact", head: true }).in("channel_id", chanIds).gte("created_at", weekAgo));
+          if (!current()) return;
+          teamMessages = count(messageResult);
+          const msgRows = rows(await safe(sb.from("messages").select("body, created_at, channel_id, sender_id, profiles(full_name)").in("channel_id", chanIds).order("created_at", { ascending: false }).limit(4)));
+          if (!current()) return;
           const chanNameById = Object.fromEntries((chanRes.data || []).map((c) => [c.id, c.name]));
-          recentMessages = (msgRows || []).map((m) => ({ body: m.body, createdAt: m.created_at, sender: (m.profiles && m.profiles.full_name) || "Someone", channel: chanNameById[m.channel_id] || "Chat" }));
+          recentMessages = (msgRows || []).filter(m => m && chanIds.includes(m.channel_id)).map((m) => ({ body: m.body, createdAt: m.created_at, sender: (m.profiles && m.profiles.full_name) || "Someone", channel: chanNameById[m.channel_id] || "Chat" }));
         }
-        const gameRows = gamesRes.data || [];
+        const gameRows = rows(gamesRes) || [];
         const wins = gameRows.filter((g) => g.team_score > g.opponent_score).length;
         const losses = gameRows.filter((g) => g.team_score < g.opponent_score).length;
 
         // Merge a small real activity feed from notes + saved plays, most recent first
         const activityItems = [
-          ...(recentNotesRes.data || []).map((n) => ({ type: "note", label: n.day_label ? `Note for ${n.day_label}` : "Practice note added", createdAt: n.created_at })),
-          ...(recentPlaysRes.data || []).map((p) => ({ type: "play", label: `Play saved: ${p.name}`, createdAt: p.created_at })),
+          ...(rows(recentNotesRes) || []).map((n) => ({ type: "note", label: n.day_label ? `Note for ${n.day_label}` : "Practice note added", createdAt: n.created_at })),
+          ...(rows(recentPlaysRes) || []).map((p) => ({ type: "play", label: `Play saved: ${p.name}`, createdAt: p.created_at })),
         ].sort((a, b) => new Date(b.createdAt) - new Date(a.createdAt)).slice(0, 5);
 
-        const streakRows = streakRes.data || [];
+        const streakRows = rows(streakRes) || [];
         const streakHighlights = streakRows.filter((r) => (r.training_streak || 0) > 0).slice(0, 3).map((r) => ({ name: r.player_name || (r.profiles && r.profiles.full_name) || "Player", streak: r.training_streak }));
         const twoWeeksAgo = Date.now() - 14 * 24 * 60 * 60 * 1000;
         const attentionPlayers = streakRows.filter((r) => !r.stats_synced_at || new Date(r.stats_synced_at).getTime() < twoWeeksAgo).slice(0, 5).map((r) => ({ name: r.player_name || (r.profiles && r.profiles.full_name) || "Player", lastSynced: r.stats_synced_at }));
@@ -6766,15 +6817,20 @@ if (status !== "pending") {
         // messages fetched — only the untracked (never-read) case is capped
         // to the last 60 days, per the never-read definition below.
         let huddleUnread = null;
+        let unreadKnown = channelsKnown && !chanIds.length;
         if (chanIds.length) {
-          const { data: readRows } = await sb.from("channel_reads").select("channel_id, last_read_at").eq("user_id", gSession.user.id).in("channel_id", chanIds);
+          const readRows = rows(await safe(sb.from("channel_reads").select("channel_id, last_read_at").eq("user_id", gSession.user.id).in("channel_id", chanIds)));
+          if (!current()) return;
+          if (readRows && readRows.every(r=>r && chanIds.includes(r.channel_id))) {
           const readMap = Object.fromEntries((readRows || []).map((r) => [r.channel_id, r.last_read_at]));
           const sixtyDaysAgo = new Date(Date.now() - 60 * 24 * 60 * 60 * 1000).toISOString();
           const trackedTimestamps = Object.values(readMap).filter(Boolean);
           const earliestTracked = trackedTimestamps.length ? trackedTimestamps.reduce((min, t) => (t < min ? t : min)) : null;
           const queryFloor = earliestTracked && earliestTracked < sixtyDaysAgo ? earliestTracked : sixtyDaysAgo;
-          const { data: unreadCandidates } = await sb.from("messages").select("channel_id, sender_id, created_at").in("channel_id", chanIds).neq("sender_id", gSession.user.id).gte("created_at", queryFloor);
-          const unreadMsgs = (unreadCandidates || []).filter((m) => {
+          const unreadCandidates = rows(await safe(sb.from("messages").select("channel_id, sender_id, created_at").in("channel_id", chanIds).neq("sender_id", gSession.user.id).gte("created_at", queryFloor)));
+          if (!current()) return;
+          unreadKnown = unreadCandidates !== null && unreadCandidates.every(m=>m && chanIds.includes(m.channel_id));
+          const unreadMsgs = (unreadKnown ? unreadCandidates : []).filter((m) => {
             const lastRead = readMap[m.channel_id];
             return lastRead ? m.created_at > lastRead : m.created_at > sixtyDaysAgo;
           });
@@ -6783,6 +6839,7 @@ if (status !== "pending") {
             const distinctChans = [...new Set(unreadMsgs.map((m) => m.channel_id))];
             huddleUnread = { count: unreadMsgs.length, channelName: distinctChans.length === 1 ? chanNameById2[distinctChans[0]] : null };
           }
+          }
         }
 
 
@@ -6790,50 +6847,56 @@ if (status !== "pending") {
         // today/tomorrow AND there's a real RSVP gap (not just because the event exists,
         // which the Next Practice metric already shows).
         let huddleSchedule = null;
-        const nextEvent = (upcomingRes.data && upcomingRes.data[0]) || null;
+        const nextEvent = upcomingRows?.[0] || null;
         if (nextEvent) {
           const hoursAway = (new Date(nextEvent.start_time) - new Date()) / (1000 * 60 * 60);
           if (hoursAway <= 48) {
             // Answers come from accounts, not players, so "how many haven't answered" can't be worked out from the roster.
-            const totals = await readRsvpTotals(activeCoachTeamId, [nextEvent.id]);
-            const noCount = totals ? totals.get(nextEvent.id).no : 0;
+            let totals = null;
+            try { totals = await readRsvpTotals(activeCoachTeamId, [nextEvent.id]); } catch (_) {}
+            if (!current()) return;
+            const noCount = totals?.get(nextEvent.id)?.no;
+            scheduleKnown = Number.isSafeInteger(noCount) && noCount >= 0;
             if (noCount > 0) huddleSchedule = { event: nextEvent, noCount };
           }
         }
 
-        if (!cancelled) {
-          setCoachHqStats({
+        if (!current() || await confirmCoach(activeCoachTeamId, userId) !== true || !current()) return;
+        {
+          const stats = {
             loaded: true,
-            activePlayers: rosterRes.count || 0,
-            nextPractice: (eventRes.data && eventRes.data[0]) || null,
+            activePlayers: count(rosterRes),
+            nextPractice: nextRows?.[0] || null, nextKnown: nextRows !== null,
             teamMessages,
-            pendingRequests: reqRes.count || 0,
-          });
-          setCoachToolStats({
+            pendingRequests: count(reqRes),
+          };
+          const tools = {
             loaded: true,
-            savedPlays: playsRes.count || 0,
-            gamesLogged: gameRows.length,
+            savedPlays: count(playsRes),
+            gamesLogged: rows(gamesRes) === null ? null : gameRows.length,
             wins, losses,
-            notes: notesRes.count || 0,
-            brackets: bracketsRes.count || 0,
-          });
-          setCoachDashboard({
+            notes: count(notesRes),
+            brackets: count(bracketsRes),
+          };
+          const dashboard = {
             loaded: true,
-            todayEvents: todayRes.data || [],
-            todayEventsTotal: todayRes.count || 0,
-            upcomingEvents: upcomingRes.data || [],
+            todayEvents: todayKnown ? todayRows : [], todayKnown,
+            todayEventsTotal: todayKnown ? todayCount : null,
+            upcomingEvents: upcomingRows || [],
             recentActivity: activityItems,
             recentMessages,
             streakHighlights,
             attentionPlayers,
             huddleSchedule,
-            huddleUnread,
-          });
+            huddleUnread, huddleComplete: scheduleKnown && unreadKnown && rows(streakRes) !== null && count(reqRes) !== null,
+          };
+          setHqSnapshot({scope: visit.scope, generation: visit.generation, stats, tools, dashboard});
+          committed = true;
         }
-      } catch (e44) { if (!cancelled) { setCoachHqStats((s) => ({ ...s, loaded: true })); setCoachToolStats((s) => ({ ...s, loaded: true })); setCoachDashboard((s) => ({ ...s, loaded: true })); } }
+      } catch (e44) { /* unverified HQ snapshot stays hidden */ } finally { if (!committed && current()) setHqFailure(visit); }
     })();
     return () => { cancelled = true; };
-  }, [section, canCoach, activeCoachTeamId]);
+  }, [hqScope, hqVisit.current.generation]);
 
   const goSection = (s, defaultTab) => { setSection(s); setTab(defaultTab || ""); };
 
@@ -9735,23 +9798,23 @@ if (status !== "pending") {
                       , coachTeams.length > 0 && (
                         React.createElement('div', { className: "coach-hq-metrics",}
                           , React.createElement('div', { className: "hq-metric",}
-                            , React.createElement('div', { className: "hq-metric-num",}, coachHqStats.loaded ? coachHqStats.activePlayers : "—")
+                            , React.createElement('div', { className: "hq-metric-num",}, coachHqStats.loaded ? (coachHqStats.activePlayers ?? "—") : "—")
                             , React.createElement('div', { className: "hq-metric-label",}, "Active Players" )
                           )
                           , React.createElement('div', { className: "hq-metric",}
                             , React.createElement('div', { className: "hq-metric-num hq-metric-num-sm" ,}
-                              , !coachHqStats.loaded ? "—" : coachHqStats.nextPractice
+                              , !coachHqStats.loaded || !coachHqStats.nextKnown ? "—" : coachHqStats.nextPractice
                                 ? new Date(coachHqStats.nextPractice.start_time).toLocaleDateString([], { month: "short", day: "numeric" })
                                 : "None set"
                             )
                             , React.createElement('div', { className: "hq-metric-label",}, "Next Practice" )
                           )
                           , React.createElement('div', { className: "hq-metric",}
-                            , React.createElement('div', { className: "hq-metric-num",}, coachHqStats.loaded ? coachHqStats.teamMessages : "—")
+                            , React.createElement('div', { className: "hq-metric-num",}, coachHqStats.loaded ? (coachHqStats.teamMessages ?? "—") : "—")
                             , React.createElement('div', { className: "hq-metric-label",}, "Messages / 7d"  )
                           )
                           , React.createElement('div', { className: "hq-metric",}
-                            , React.createElement('div', { className: "hq-metric-num",}, coachHqStats.loaded ? coachHqStats.pendingRequests : "—")
+                            , React.createElement('div', { className: "hq-metric-num",}, coachHqStats.loaded ? (coachHqStats.pendingRequests ?? "—") : "—")
                             , React.createElement('div', { className: "hq-metric-label",}, "Pending Requests" )
                           )
                         )
@@ -9766,7 +9829,7 @@ if (status !== "pending") {
               React.createElement(React.Fragment, null
                 , React.createElement('div', { className: "card mission-card", style: { maxWidth: 460, margin: "18px auto 0", cursor: "pointer" }, onClick: () => setTab("builder"),}
                   , React.createElement('div', { className: "mission-title",}, "Today" )
-                  , !coachDashboard.loaded ? React.createElement('div', { className: "lock-note",}, "Loading…") : coachDashboard.todayEvents.length === 0 ? (
+                  , !coachDashboard.loaded ? React.createElement('div', { className: "lock-note",}, hqUnavailable ? React.createElement('button', { className: "chip", onClick: e => { e.stopPropagation(); setHqRetry(v => v+1); }}, "Could not confirm team details. Check again") : "Loading…") : !coachDashboard.todayKnown ? React.createElement("button", { className: "chip", onClick: e => { e.stopPropagation(); setHqRetry(v=>v+1); } }, "Today unavailable. Check again") : coachDashboard.todayEvents.length === 0 ? (
                     React.createElement(React.Fragment, null
                       , React.createElement('div', { className: "mission-body",}, "Nothing scheduled today."  )
                       , React.createElement('div', { className: "mission-body", style: { marginTop: 6, fontWeight: 600, color: "var(--accent)" },}, "+ Add Event" )
@@ -9836,10 +9899,10 @@ if (status !== "pending") {
                         , React.createElement('span', { className: "huddle-title",}, "The Huddle" )
                         , React.createElement('span', { className: "huddle-sub",}, "What needs your attention" )
                       )
-                      , !coachDashboard.loaded ? React.createElement('div', { className: "lock-note",}, "Loading…") : huddleItems.length === 0 ? (
+                      , !coachDashboard.loaded ? React.createElement('div', { className: "lock-note",}, hqUnavailable ? "Team details unconfirmed." : "Loading…") : huddleItems.length === 0 ? (
                         React.createElement('div', { className: "huddle-clear",}
                           , React.createElement('i', { className: "fa-solid fa-circle-check",} )
-                          , " You're all caught up."
+                          , coachDashboard.huddleComplete ? " You're all caught up." : " Some signals unavailable."
                         )
                       ) : (
                         huddleItems.map((it) => (
@@ -9853,6 +9916,7 @@ if (status !== "pending") {
                           )
                         ))
                       )
+                      , coachDashboard.loaded && !coachDashboard.huddleComplete && huddleItems.length > 0 && React.createElement("div", {className:"lock-note"}, "Some signals unavailable.")
                     );
                   })()
 
@@ -9889,16 +9953,17 @@ if (status !== "pending") {
             case "library": return `${library.length} Drill${library.length === 1 ? "" : "s"}`;
             case "builder": {
               if (!coachHqStats.loaded) return null;
+              if (!coachHqStats.nextKnown) return "—";
               if (!coachHqStats.nextPractice) return "No practice set";
               const d = new Date(coachHqStats.nextPractice.start_time);
               const isToday = d.toDateString() === new Date().toDateString();
               return `Next: ${isToday ? "Today" : d.toLocaleDateString([], { month: "short", day: "numeric" })} ${d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
             }
-            case "whiteboard": return coachToolStats.loaded ? `${coachToolStats.savedPlays} Saved Play${coachToolStats.savedPlays === 1 ? "" : "s"}` : null;
-            case "gamestats": return coachToolStats.loaded ? `${coachToolStats.gamesLogged} Game${coachToolStats.gamesLogged === 1 ? "" : "s"} Logged` : null;
-            case "gameday": return coachToolStats.loaded ? (coachToolStats.gamesLogged > 0 ? `${coachToolStats.wins}-${coachToolStats.losses} Record` : "No games yet") : null;
-            case "bracket": return coachToolStats.loaded ? (coachToolStats.brackets > 0 ? `${coachToolStats.brackets} Bracket${coachToolStats.brackets === 1 ? "" : "s"}` : "No bracket yet") : null;
-            case "notes": return coachToolStats.loaded ? `${coachToolStats.notes} Note${coachToolStats.notes === 1 ? "" : "s"}` : null;
+            case "whiteboard": return coachToolStats.loaded ? coachToolStats.savedPlays == null ? "—" : `${coachToolStats.savedPlays} Saved Play${coachToolStats.savedPlays === 1 ? "" : "s"}` : null;
+            case "gamestats": return coachToolStats.loaded ? coachToolStats.gamesLogged == null ? "—" : `${coachToolStats.gamesLogged} Game${coachToolStats.gamesLogged === 1 ? "" : "s"} Logged` : null;
+            case "gameday": return coachToolStats.loaded ? coachToolStats.gamesLogged == null ? "—" : (coachToolStats.gamesLogged > 0 ? `${coachToolStats.wins}-${coachToolStats.losses} Record` : "No games yet") : null;
+            case "bracket": return coachToolStats.loaded ? coachToolStats.brackets == null ? "—" : (coachToolStats.brackets > 0 ? `${coachToolStats.brackets} Bracket${coachToolStats.brackets === 1 ? "" : "s"}` : "No bracket yet") : null;
+            case "notes": return coachToolStats.loaded ? coachToolStats.notes == null ? "—" : `${coachToolStats.notes} Note${coachToolStats.notes === 1 ? "" : "s"}` : null;
             case "starters": return `${STARTER_WORKOUTS_SEED.length} Workouts`;
             case "requests": return `${requests.length} Pending`;
             case "quotes": return `${quotes.length} Quotes`;
