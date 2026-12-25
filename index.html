@@ -6259,8 +6259,9 @@ function App() {
       if (!coach) rows = coach === null ? null : "not-coach";
     }
     if (turn !== joinRequestsTurn.current) return;
-    unsureRequests.current[scope] = [...unsure];
-    setUnsureCount(unsure.size);
+    // Settle earlier answers only with a trusted list and confirmed access. Otherwise they all stay open.
+    if (Array.isArray(rows)) unsureRequests.current[scope] = [...unsure];
+    setUnsureCount((unsureRequests.current[scope] || []).length);
     setPendingJoinRequests(Array.isArray(rows) ? rows : []);
     setJoinRequestsFor(joinScope(teamId));
     setJoinRequestsFailed(rows === "not-coach" ? "Your coach access to this team couldn't be confirmed." : rows ? "" : "Couldn't load join requests.");
