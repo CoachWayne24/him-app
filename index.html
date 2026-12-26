@@ -1376,46 +1376,6 @@ function WhiteboardHero({ sparkle }) {
 }
 
 /* ---------------------------------------------------------
-   API CALL
---------------------------------------------------------- */
-async function fetchCoachingNotes({ position, level, ageGroup, focus, goal, drills }) {
-  const levelLabel = _optionalChain([LEVELS, 'access', _4 => _4.find, 'call', _5 => _5((l) => l.id === level), 'optionalAccess', _6 => _6.label]) || "Intermediate";
-  const ageLabel = _optionalChain([AGE_GROUPS, 'access', _7 => _7.find, 'call', _8 => _8((a) => a.id === ageGroup), 'optionalAccess', _9 => _9.label]) || "";
-  const toneNote = ageGroup === "youth"
-    ? "This player is a kid (8-12). Keep coaching cues simple, encouraging, and concrete — short sentences, no jargon, positive framing."
-    : ageGroup === "teen"
-    ? "This player is a teenager (13-17). Coaching cues can push harder and talk about competition, but stay encouraging, not harsh."
-    : "This player is an adult. Coaching cues can be direct and technical.";
-  const drillList = drills.map((d) => `${d.uid}: ${d.name} (${d.cat})`).join("\n");
-  const prompt = `You are a veteran basketball skills trainer. A player gave you this profile:
-Position: ${position}
-Skill level: ${levelLabel}
-Age group: ${ageLabel}
-Focus areas: ${focus.join(", ") || "player's own drill selection"}
-Stated goal: "${goal || "general improvement"}"
-
-${toneNote}
-
-Session drills:
-${drillList}
-
-Return ONLY valid JSON, no markdown fences, no preamble:
-{
-  "planTitle": "short punchy session title, under 6 words",
-  "summary": "2-3 sentences in a coach's voice, direct and motivating",
-  "notes": [ { "id": "<uid>", "note": "one specific coaching cue, under 20 words" }, ... one per drill ... ]
-}`;
-  const response = await fetch("https://api.anthropic.com/v1/messages", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 1000, messages: [{ role: "user", content: prompt }] }),
-  });
-  const data = await response.json();
-  const text = data.content.map((b) => b.text || "").join("");
-  return JSON.parse(text.replace(/```json|```/g, "").trim());
-}
-
-/* ---------------------------------------------------------
    PLAN OUTPUT
 --------------------------------------------------------- */
 const CATEGORY_INTROS = {
@@ -9971,34 +9931,16 @@ if (status !== "pending") {
     setError(""); setLoading(true); setPlan(null); setPlanSaved(false); setPlanCompleted(false);
     const pool = getPool(ageGroup);
     const drills = autoBuildPlan({ pool, level, focus, equipment, minutesTarget });
-    try {
-      const ai = await fetchCoachingNotes({ position, level, ageGroup, focus, goal, drills });
-      if(trainingDraftVisit.current!==visit)return;
-      const noteMap = {}; (ai.notes || []).forEach((n) => (noteMap[n.id] = n.note));
-      setNotesById(noteMap); setPlanTitle(ai.planTitle || "Today's Session"); setSummary(ai.summary || "");
-    } catch (e96) {
-      if(trainingDraftVisit.current!==visit)return;
-      setNotesById({}); setPlanTitle("Today's Session");
-      setSummary("Quality reps beat rushed volume. Show up, even for five minutes — consistency is what builds skill.");
-    }
+    if(trainingDraftVisit.current!==visit)return;
+    setNotesById({}); setPlanTitle("Today's Session");
+    setSummary("Quality reps beat rushed volume. Show up, even for five minutes — consistency is what builds skill.");
     setPlan(drills); setLoading(false);
   }, [library, previewTier, isAdmin, position, level, ageGroup, focus, equipment, minutesTarget, goal]);
 
-  const buildManual = async (withAi) => {
-    const visit=trainingDraftVisit.current;
+  const buildManual = () => {
     if (manualPicks.length === 0) { setError("Add at least one drill to your plan."); return; }
     setError(""); setPlanSaved(false); setPlanCompleted(false);
-    if (!withAi) {
-      setNotesById({}); setPlanTitle(goal || "My Custom Session"); setSummary(""); setPlan([...manualPicks]); return;
-    }
-    setLoading(true);
-    try {
-      const ai = await fetchCoachingNotes({ position, level, ageGroup, focus: [], goal, drills: manualPicks });
-      if(trainingDraftVisit.current!==visit)return;
-      const noteMap = {}; (ai.notes || []).forEach((n) => (noteMap[n.id] = n.note));
-      setNotesById(noteMap); setPlanTitle(ai.planTitle || "My Custom Session"); setSummary(ai.summary || "");
-    } catch (e97) { if(trainingDraftVisit.current!==visit)return;setNotesById({}); setPlanTitle("My Custom Session"); setSummary(""); }
-    setPlan([...manualPicks]); setLoading(false);
+    setNotesById({}); setPlanTitle(goal || "My Custom Session"); setSummary(""); setPlan([...manualPicks]);
   };
 
   const savePlan = async () => {
@@ -12311,7 +12253,7 @@ if (status !== "pending") {
               )
             )
             , React.createElement('div', { className: "field", style: { marginTop: 20 },}
-              , React.createElement('label', { className: "field-label",}, "Goal (optional — used for AI coaching notes)"       )
+              , React.createElement('label', { className: "field-label",}, tab === "manual" ? "Goal (optional — manual plan title)" : "Goal (optional — used only for manual plans)"       )
               , React.createElement('input', { className: "text-input", placeholder: "e.g. tighten my handle before tryouts"     , value: goal, onChange: (e) => setGoal(e.target.value),} )
             )
           )
@@ -12416,8 +12358,8 @@ if (status !== "pending") {
                   )
                 )
               )
-              , React.createElement('button', { className: "generate-btn", onClick: () => buildManual(true), disabled: loading,}, loading ? "Adding Coaching Notes..." : "Build Plan With AI Coaching Notes")
-              , React.createElement('button', { className: "generate-btn secondary" , onClick: () => buildManual(false), disabled: loading,}, "Build Plan Without AI Notes"    )
+              , React.createElement("div",{className:"lock-note",role:"status"},"AI coaching notes are paused during the pilot. Build your plan with the free drill library.")
+              , React.createElement('button', { className: "generate-btn", onClick: buildManual, disabled: loading,}, "Build Plan")
               , error && React.createElement('div', { className: "error-text",}, error)
             )
           )
