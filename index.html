@@ -2551,15 +2551,18 @@ function GroupsHub({ session, onSignOut, initialView }) {
     if (!code) return;
     const { data, error } = await sb.rpc("find_team_by_invite_code", { _code: code });
     if (error || !data || !data.length) { setJoinErr("No team found with that code. Double-check with your coach."); return; }
-    setJoinPreview(data[0]);
+    setJoinPreview({ ...data[0], code });
   };
 
   const confirmJoin = async () => {
     if (!joinPreview) return;
     setBusy(true);
     try {
-      const { error } = await sb.from("team_members").insert({ team_id: joinPreview.id, user_id: userId, role: "parent", player_name: joinPlayerName.trim() || null });
+      // The server checks the code and always joins as a parent. Trying again is safe: it never adds a second membership.
+      const { data, error } = await sb.rpc("him_join_team", { _invite_code: joinPreview.code, _player_name: joinPlayerName.trim() || null });
+      if (error && error.code === "PGRST202") throw new Error("Joining isn't available right now. Please try again later.");
       if (error) throw error;
+      if (!Array.isArray(data) || data.length !== 1 || data[0].team_id !== joinPreview.id || data[0].user_id !== userId) throw new Error("We couldn't confirm that you joined. Please try again.");
       setJoinCode(""); setJoinPreview(null); setShowJoinTeam(false); setJoinPlayerName("");
       await loadTeams();
       setActiveTeamId(joinPreview.id);
@@ -2630,7 +2633,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
     setBusy(true);
     try {
       const { data: group, error } = await sb.from("groups").insert({
-        team_id: activeTeamId, name: "Direct Message", is_dm: true, created_by: userId,
+        team_id: activeTeamId, name: "Direct Message", is_dm: true, is_private: false, created_by: userId,
       }).select().single();
       if (error) throw error;
       await sb.from("group_members").insert([
