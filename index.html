@@ -2026,9 +2026,11 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
   const [showManageMembers, setShowManageMembers] = useState(false);
   const [pendingAddIds, setPendingAddIds] = useState(new Set());
 
-  const [messages, setMessages] = useState([]);
-  const [messagesLoaded, setMessagesLoaded] = useState(false);
-  const [msgDraft, setMsgDraft] = useState("");
+  const [msgState, setMsgState] = useState({ channel: null, status: "loading", list: [] });
+  const [msgRetry, setMsgRetry] = useState(0);
+  const [drafts, setDrafts] = useState({}); // unsent text, kept with the conversation it was typed in
+  const teamNow = useRef(null), groupNow = useRef(null);
+  teamNow.current = activeTeamId; groupNow.current = activeGroupId;
   const chatEndRef = useRef(null);
 
   const userId = session.user.id;
@@ -2114,6 +2116,7 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
     if (coachScheduleOnly||!activeTeamId) { setRoster([]); setRosterLoaded(true); return; }
     setRosterLoaded(false);
     const { data } = await sb.from("team_members").select("user_id, role, profiles(full_name)").eq("team_id", activeTeamId);
+    if (teamNow.current !== activeTeamId) return;
     setRoster((data || []).map((r) => ({ userId: r.user_id, role: r.role, fullName: _optionalChain([r, 'access', _10 => _10.profiles, 'optionalAccess', _11 => _11.full_name]) || "Teammate" })));
     setRosterLoaded(true);
   }, [activeTeamId]);
@@ -2390,12 +2393,17 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
   }, [activeTeamId]);
 
   /* -------- load groups for active team -------- */
+  const groupsTurn = useRef(0);
   const loadGroups = useCallback(async () => {
+    if (teamNow.current !== activeTeamId) return;
+    const turn = ++groupsTurn.current;
     if (coachScheduleOnly||!activeTeamId) { setGroups([]); setGroupsLoaded(true); return; }
     setGroupsLoaded(false);
     const { data: groupRows } = await sb.from("groups").select("*").eq("team_id", activeTeamId).order("created_at");
+    if (turn !== groupsTurn.current) return;
     const ids = (groupRows || []).map((g) => g.id);
     const { data: allMembers } = ids.length ? await sb.from("group_members").select("group_id, user_id, profiles(full_name)").in("group_id", ids) : { data: [] };
+    if (turn !== groupsTurn.current) return;
     setGroups(groupRows || []);
     setMyGroupIds(new Set((allMembers || []).filter((m) => m.user_id === userId).map((m) => m.group_id)));
     const counts = {};
@@ -2412,29 +2420,40 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
   useEffect(() => { loadGroups(); setActiveGroupId(null); }, [activeTeamId]); // eslint-disable-line
 
   /* -------- load members of the open group (for the member-avatar row + manage panel) -------- */
+  const membersTurn = useRef(0);
   const loadActiveGroupMembers = useCallback(async () => {
-    if (!activeGroupId) { setActiveGroupMembers([]); return; }
+    if (groupNow.current !== activeGroupId) return;
+    const turn = ++membersTurn.current;
+    setActiveGroupMembers([]);
+    if (!activeGroupId) return;
     const { data } = await sb.from("group_members").select("user_id, profiles(full_name)").eq("group_id", activeGroupId);
+    if (turn !== membersTurn.current) return;
     setActiveGroupMembers((data || []).map((r) => ({ userId: r.user_id, fullName: _optionalChain([r, 'access', _15 => _15.profiles, 'optionalAccess', _16 => _16.full_name]) || "Teammate" })));
   }, [activeGroupId]);
 
   useEffect(() => { loadActiveGroupMembers(); setShowManageMembers(false); setPendingAddIds(new Set()); }, [loadActiveGroupMembers]);
 
   /* -------- channels nested inside the open group -------- */
-  const [channels, setChannels] = useState([]);
-  const [channelsLoaded, setChannelsLoaded] = useState(false);
+  // Everything here is tagged with the group it belongs to. A late reply for another conversation is ignored,
+  // and nothing can be sent until this conversation's own channel and messages are loaded.
+  const [chanState, setChanState] = useState({ group: null, status: "loading", list: [] });
+  const chanTurn = useRef(0);
+  const channels = chanState.group === activeGroupId && chanState.status === "ok" ? chanState.list : [];
   const [activeChannelId, setActiveChannelId] = useState(null);
   const [showNewChannel, setShowNewChannel] = useState(false);
   const [newChannelName, setNewChannelName] = useState("");
 
   const loadChannels = useCallback(async () => {
-    if (!activeGroupId) { setChannels([]); setChannelsLoaded(true); setActiveChannelId(null); return; }
-    setChannelsLoaded(false);
-    const { data } = await sb.from("channels").select("*").eq("group_id", activeGroupId).order("created_at");
-    setChannels(data || []);
-    setActiveChannelId((prev) => (data && data.some((c) => c.id === prev) ? prev : data && data[0] ? data[0].id : null));
-    setChannelsLoaded(true);
+    if (groupNow.current !== activeGroupId) return;
+    const turn = ++chanTurn.current, group = activeGroupId;
+    if (!group) { setChanState({ group: null, status: "ok", list: [] }); return; }
+    setChanState((prev) => (prev.group === group && prev.status === "ok" ? prev : { group, status: "loading", list: [] }));
+    let r;
+    try { r = await sb.from("channels").select("*").eq("group_id", group).order("created_at"); } catch (ex) { r = { error: ex }; }
+    if (turn !== chanTurn.current) return;
+    setChanState(r.error || !Array.isArray(r.data) ? { group, status: "error", list: [] } : { group, status: "ok", list: r.data.filter((c) => c.group_id === group) });
   }, [activeGroupId]);
+  const openChannelId = channels.some((c) => c.id === activeChannelId) ? activeChannelId : channels[0] ? channels[0].id : null;
   useEffect(() => { loadChannels(); }, [loadChannels]);
 
   const createChannel = async () => {
@@ -2463,41 +2482,46 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
 
   /* -------- load + subscribe to messages for the active channel -------- */
   useEffect(() => {
-    if (!activeChannelId) { setMessages([]); return; }
+    if (!openChannelId) return;
     let cancelled = false;
-    setMessagesLoaded(false);
+    setMsgState({ channel: openChannelId, status: "loading", list: [] });
     (async () => {
-      const { data } = await sb
+      let r;
+      try { r = await sb
         .from("messages")
         .select("id, body, created_at, sender_id, profiles(full_name)")
-        .eq("channel_id", activeChannelId)
+        .eq("channel_id", openChannelId)
         .order("created_at", { ascending: true })
-        .limit(200);
-      if (!cancelled) { setMessages(data || []); setMessagesLoaded(true); }
+        .limit(200); } catch (ex) { r = { error: ex }; }
+      if (cancelled) return;
+      if (r.error || !Array.isArray(r.data)) { setMsgState({ channel: openChannelId, status: "error", list: [] }); return; }
+      // Keep anything that arrived live while this was loading.
+      setMsgState((prev) => ({ channel: openChannelId, status: "ok", list: [...r.data, ...(prev.channel === openChannelId ? prev.list.filter((m) => !r.data.some((x) => x.id === m.id)) : [])] }));
     })();
 
     // Mark this channel read — only fires here, because this effect only runs
     // when the user is actually looking at a channel's messages. Coach HQ's
-    // background dashboard query never touches activeChannelId, so loading
+    // background dashboard query never touches openChannelId, so loading
     // Coach HQ or The Huddle can never trigger this.
     sb.from("channel_reads").upsert(
-      { channel_id: activeChannelId, user_id: userId, last_read_at: new Date().toISOString() },
+      { channel_id: openChannelId, user_id: userId, last_read_at: new Date().toISOString() },
       { onConflict: "channel_id,user_id" }
     ).then(() => {}, () => {});
 
     const channel = sb
-      .channel(`messages-${activeChannelId}`)
-      .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages", filter: `channel_id=eq.${activeChannelId}` }, async (payload) => {
+      .channel(`messages-${openChannelId}`)
+      .on("postgres_changes", { event: "INSERT", schema: "public", table: "messages", filter: `channel_id=eq.${openChannelId}` }, async (payload) => {
         const row = payload.new;
         const { data: senderProfile } = await sb.from("profiles").select("full_name").eq("id", row.sender_id).single();
-        setMessages((prev) => [...prev, { ...row, profiles: senderProfile }]);
+        if (cancelled) return;
+        setMsgState((prev) => (prev.channel !== openChannelId || prev.list.some((m) => m.id === row.id) ? prev : { ...prev, list: [...prev.list, { ...row, profiles: senderProfile }] }));
       })
       .subscribe();
 
     return () => { cancelled = true; sb.removeChannel(channel); };
-  }, [activeChannelId]);
+  }, [openChannelId, msgRetry]);
 
-  useEffect(() => { _optionalChain([chatEndRef, 'access', _17 => _17.current, 'optionalAccess', _18 => _18.scrollIntoView, 'call', _19 => _19({ behavior: "smooth" })]); }, [messages]);
+  useEffect(() => { _optionalChain([chatEndRef, 'access', _17 => _17.current, 'optionalAccess', _18 => _18.scrollIntoView, 'call', _19 => _19({ behavior: "smooth" })]); }, [msgState]);
 
   /* -------- actions -------- */
   const createTeam = async () => {
@@ -2651,10 +2675,22 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
   };
 
   const startDM = async (otherUserId) => {
-    const existing = groups.find((g) => g.is_dm && (groupMembersByGroup[g.id] || []).some((m) => m.userId === otherUserId));
-    if (existing) { setActiveGroupId(existing.id); return; }
+    // Reuse a conversation only when it's exactly the two of us right now.
+    const existing = groups.find((g) => { const m = groupMembersByGroup[g.id] || []; return g.is_dm && m.length === 2 && m.some((x) => x.userId === userId) && m.some((x) => x.userId === otherUserId); });
     setBusy(true);
     try {
+      if (existing) {
+        const found = await sb.from("channels").select("id").eq("group_id", existing.id).limit(1);
+        if (found.error || !Array.isArray(found.data)) throw new Error("Couldn't open the conversation. Please try again.");
+        if (found.data.length === 0) {
+          // An earlier start stopped partway. Finish it instead of leaving a conversation that can't be used.
+          const finish = await sb.from("channels").insert({ group_id: existing.id, team_id: activeTeamId, name: "General", created_by: userId });
+          if (finish.error) throw new Error("Couldn't start the conversation. Please try again.");
+        }
+        if (teamNow.current !== activeTeamId) return;
+        if (groupNow.current === existing.id) await loadChannels(); else setActiveGroupId(existing.id);
+        return;
+      }
       const { data: group, error } = await sb.from("groups").insert({
         team_id: activeTeamId, name: "Direct Message", is_dm: true, is_private: false, created_by: userId,
       }).select().single();
@@ -2666,9 +2702,11 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
       if (added.error) throw new Error("Couldn't start the conversation. Please try again.");
       const opened = await sb.from("channels").insert({ group_id: group.id, team_id: activeTeamId, name: "General", created_by: userId });
       if (opened.error) throw new Error("Couldn't start the conversation. Please try again.");
+      if (teamNow.current !== activeTeamId) return;
       await loadGroups();
-      setActiveGroupId(group.id);
+      if (teamNow.current === activeTeamId) setActiveGroupId(group.id);
     } catch (ex) {
+      loadGroups();
       alert(ex.message || "Could not start the conversation.");
     } finally { setBusy(false); }
   };
@@ -2679,7 +2717,7 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
       const { error } = await sb.from("group_members").insert({ group_id: groupId, user_id: userId, added_by: userId });
       if (error) throw new Error("Couldn't join that group. Please try again.");
       await loadGroups();
-      setActiveGroupId(groupId);
+      if (teamNow.current === activeTeamId) setActiveGroupId(groupId);
     } catch (ex) {
       alert(ex.message || "Could not join group.");
     } finally { setBusy(false); }
@@ -2708,16 +2746,22 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
     } finally { setBusy(false); }
   };
 
-  const [msgUrgent, setMsgUrgent] = useState(false);
+  const messages = openChannelId && msgState.channel === openChannelId ? msgState.list : [];
+  const chatStatus = !channels.length && (chanState.group !== activeGroupId || chanState.status === "loading") ? "loading"
+    : chanState.status === "error" ? "error" : !openChannelId ? "none" : msgState.channel !== openChannelId ? "loading" : msgState.status;
+  const msgDraft = (openChannelId && drafts[openChannelId]?.text) || "", msgUrgent = !!(openChannelId && drafts[openChannelId]?.urgent);
+  const setDraft = (channel, change) => channel && setDrafts((all) => ({ ...all, [channel]: { text: "", urgent: false, ...all[channel], ...change } }));
   const sendMessage = async (e) => {
     e.preventDefault();
-    const body = msgDraft.trim();
-    if (!body || !activeChannelId) return;
-    setMsgDraft("");
-    const wasUrgent = msgUrgent;
-    setMsgUrgent(false);
-    const { error } = await sb.from("messages").insert({ channel_id: activeChannelId, sender_id: userId, body, is_urgent: wasUrgent });
-    if (error) alert(error.message);
+    const channel = openChannelId, body = msgDraft.trim(), wasUrgent = msgUrgent;
+    if (!body || !channel || chatStatus !== "ok") return;
+    setDraft(channel, { text: "", urgent: false });
+    let error;
+    try { ({ error } = await sb.from("messages").insert({ channel_id: channel, sender_id: userId, body, is_urgent: wasUrgent })); } catch (ex) { error = ex; }
+    if (!error) return;
+    // Put the text back with its own conversation, unless something new has been typed there.
+    setDrafts((all) => (all[channel]?.text ? all : { ...all, [channel]: { text: body, urgent: wasUrgent } }));
+    alert(error.code ? "Your message wasn't sent. It's still in the box." : "We couldn't confirm your message was sent. Check the conversation before sending it again.");
   };
 
   const activeGroup = groups.find((g) => g.id === activeGroupId) || null;
@@ -3391,7 +3435,7 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
           , React.createElement('div', { style: { display: "flex", justifyContent: "space-between", alignItems: "flex-start", flexWrap: "wrap", gap: 10, marginBottom: 10 },}
             , React.createElement('div', null
               , React.createElement('div', { className: "planner-title", style: { marginBottom: 4 },}
-                , activeGroup.is_dm ? (_optionalChain([activeGroupMembers, 'access', _46 => _46.find, 'call', _47 => _47((m) => m.userId !== userId), 'optionalAccess', _48 => _48.fullName]) || "Direct Message") : activeGroup.name
+                , activeGroup.is_dm ? ((groupMembersByGroup[activeGroup.id] || []).find((m) => m.userId !== userId)?.fullName || "Direct Message") : activeGroup.name
               )
               , React.createElement('div', { className: "member-avatars",}
                 , activeGroupMembers.slice(0, 8).map((m) => (
@@ -3409,7 +3453,7 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
             React.createElement('div', { style: { marginBottom: 14 },}
               , React.createElement('div', { className: "chip-row",}
                 , channels.map((c) => (
-                  React.createElement('span', { key: c.id, className: `chip ${activeChannelId === c.id ? "active" : ""}`, onClick: () => setActiveChannelId(c.id), style: { cursor: "pointer" },}, "# "
+                  React.createElement('span', { key: c.id, className: `chip ${openChannelId === c.id ? "active" : ""}`, onClick: () => setActiveChannelId(c.id), style: { cursor: "pointer" },}, "# "
                      , c.name
                     , channels.length > 1 && React.createElement('button', { className: "mini-arrow", style: { marginLeft: 4 }, onClick: (e) => { e.stopPropagation(); deleteChannel(c.id); }, title: "Delete channel" ,}, "×")
                   )
@@ -3450,8 +3494,10 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
           )
 
           , React.createElement('div', { className: "chat-messages",}
-            , !messagesLoaded && React.createElement('div', { className: "loading-row",}, "Loading messages…" )
-            , messagesLoaded && messages.length === 0 && React.createElement('div', { className: "empty-state",}, "No messages yet. Say hello."    )
+            , chatStatus === "loading" && React.createElement('div', { className: "loading-row",}, "Loading messages…" )
+            , chatStatus === "error" && React.createElement('div', { className: "empty-state", role: "status",}, "Couldn't load this conversation. ", React.createElement('button', { className: "small-btn", onClick: () => { if (chanState.status === "error") loadChannels(); else setMsgRetry((n) => n + 1); },}, "Try again"))
+            , chatStatus === "none" && React.createElement('div', { className: "empty-state", role: "status",}, activeGroup.is_dm ? "This conversation wasn't finished setting up. Choose the person again under Start a Conversation." : "No channel here yet.")
+            , chatStatus === "ok" && messages.length === 0 && React.createElement('div', { className: "empty-state",}, "No messages yet. Say hello."    )
             , messages.map((m) => {
               const mine = m.sender_id === userId;
               return (
@@ -3470,13 +3516,13 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
           )
           , _optionalChain([activeTeam, 'optionalAccess', _53 => _53.role]) === "coach" && (
             React.createElement('label', { className: "urgent-toggle",}
-              , React.createElement('input', { type: "checkbox", checked: msgUrgent, onChange: (e) => setMsgUrgent(e.target.checked),} ), "🚨 Mark this message Urgent (highlighted for everyone)"
+              , React.createElement('input', { type: "checkbox", checked: msgUrgent, disabled: chatStatus !== "ok", onChange: (e) => setDraft(openChannelId, { urgent: e.target.checked }),} ), "🚨 Mark this message Urgent (highlighted for everyone)"
 
             )
           )
           , React.createElement('form', { className: "chat-input-row", onSubmit: sendMessage,}
-            , React.createElement('input', { className: "text-input", value: msgDraft, onChange: (e) => setMsgDraft(e.target.value), placeholder: "Message the group…"  ,} )
-            , React.createElement('button', { className: `generate-btn ${msgUrgent ? "urgent" : ""}`, style: { width: "auto", marginTop: 0 }, type: "submit",}, msgUrgent ? "Send Urgent" : "Send")
+            , React.createElement('input', { className: "text-input", value: msgDraft, disabled: chatStatus !== "ok", onChange: (e) => setDraft(openChannelId, { text: e.target.value }), placeholder: chatStatus === "ok" ? (activeGroup.is_dm ? "Type a message…" : "Message the group…") : "One moment…",} )
+            , React.createElement('button', { className: `generate-btn ${msgUrgent ? "urgent" : ""}`, style: { width: "auto", marginTop: 0 }, type: "submit", disabled: chatStatus !== "ok",}, msgUrgent ? "Send Urgent" : "Send")
           )
         )
       )
