@@ -6118,7 +6118,13 @@ function App() {
     if(!rootAccountActor||!rootAccountIsCurrent())return null;
     try{
       const result=await sb.from("team_members").select("user_id, team_id, role, team:teams(id, name, theme_key)",{count:"exact"}).eq("user_id",rootAccountActor);
-      if(!rootAccountIsCurrent()||!await rootAccountVerified())return null;
+      if(!rootAccountIsCurrent())return null;
+      const who=await sb.auth.getUser();
+      if(!rootAccountIsCurrent())return null;
+      // A clear refusal or a different sign-in empties the list. A dropped connection returns null: not known.
+      if(who?.data?.user&&who.data.user.id!==rootAccountActor)return [];
+      if(result?.error&&([401,403].includes(result.status)||["42501","PGRST301","PGRST302"].includes(result.error.code)))return [];
+      if(who?.error||who?.data?.user?.id!==rootAccountActor)return null;
       const data=result?.data;
       if(result?.error||!Array.isArray(data)||result.count!==data.length||
         new Set(data.map(r=>r?.team_id)).size!==data.length||!data.every(r=>r&&r.user_id===rootAccountActor&&typeof r.team_id==="string"&&r.team_id&&typeof r.role==="string"&&r.team&&r.team.id===r.team_id&&typeof r.team.name==="string"))return null;
@@ -6782,7 +6788,9 @@ if (status !== "pending") {
     (async()=>{
       const result=await rootReadTeams();
       if(!current())return;
-      const rows=result||[];
+      // On a dropped connection keep the last confirmed list, so an open tool and its unsaved notes stay put. The server still checks every save.
+      if(result===null){setCoachCheckDone(true);return;}
+      const rows=result;
       setMyTeams(rows);
       setIsTeamCoach(rows.some(r=>r.role==="coach"));
       setActiveCoachTeamId(prev=>rows.some(r=>r.id===prev&&r.role==="coach")?prev:(rows.find(r=>r.role==="coach")?.id||null));
