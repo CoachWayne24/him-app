@@ -5101,7 +5101,7 @@ function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
   const sameStat=(op,e)=>!!e&&typeof e.id==="string"&&e.id&&e.game_id===op.game&&e.team_id===op.team&&e.game_player_id===op.player&&e.category_id===op.cat&&Number.isSafeInteger(e.value)&&e.value>=0;
   const commitCell=(state,cell,e)=>{
     cell.confirmed=e?{id:e.id,value:e.value}:null;
-    cell.flight=null;cell.review=null;
+    cell.flight=null;cell.review=null;cell.unverified=false;
     if(queueVisible(state)){const map={...entrySnapshot.current};if(e)map[cell.op.key]=cell.confirmed;else delete map[cell.op.key];entrySnapshot.current=map;setEntries(map);}
     updateQueueView(state);
   };
@@ -5140,10 +5140,11 @@ function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
           // Matching returned row is a receipt; old scopes do not update current UI.
           if(!live()){flight.receipt=e;setHold(state);break;}
           commitCell(state,cell,e);
-        }catch(e){setHold(state);break;}
+        }catch(e){state.autoCheck=true;setHold(state);break;}
       }
     }finally{
       state.busy=false;
+      if(state.autoCheck){state.autoCheck=false;setTimeout(()=>{if(queueVisible(state)&&state.hold&&!state.busy&&!state.checking&&lease.current==="ok")recheckStats();},0);}
       if(!queuedCount(state)&&!state.hold){reviewPendingGameWrites.delete(state.visit.key);state.cells.clear();}
       updateQueueView(state);
       if(queueVisible(state)&&!state.hold&&lease.current==="ok"&&queuedCount(state))runStatQueue(state);
@@ -5158,7 +5159,7 @@ function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
     const key=gamePlayerId+":"+categoryId;
     let cell=state.cells.get(key);
     if(!cell){cell={op:{game:activeGameId,team:teamId,actor:userId,player:gamePlayerId,cat:categoryId,key},confirmed:entrySnapshot.current[key]||null,wait:[],flight:null,review:null};state.cells.set(key,cell);}
-    cell.wait.push({kind,value});cell.review=null;
+    cell.wait.push({kind,value});
     reviewPendingGameWrites.set(visit.key,state);
     ++entrySeq.current;updateQueueView(state);
     if(lease.current==="ok"&&!state.hold)runStatQueue(state);
@@ -5170,46 +5171,73 @@ function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
     if(old?.busy)return;
     if(old&&old.visit!==visit){old.visit=visit;old.hold=true;writeRef.current=old;}
     const state=activeQueue();
+    if(state?.checking)return;
     if(!state||!queuedCount(state)){
       if(state){state.hold=false;reviewPendingGameWrites.delete(visit.key);updateQueueView(state);}
       loadGamePlayers();loadEntries();return;
     }
-    if(lease.current!=="ok")return;
-    const authorized=await confirmCoach(teamId,userId);
-    if(!queueVisible(state))return;
-    if(authorized===false){refuse();return;}
-    if(authorized!==true||lease.current!=="ok")return;
-    for(const cell of state.cells.values()){
-      if(!cell.flight&&!cell.wait.length)continue;
-      try{
-        const r=await readStatCell(cell.op);
-        if(!queueVisible(state)||lease.current!=="ok")return;
-        if(r?.error||!Array.isArray(r?.data)||r.count!==r.data.length||r.data.length>1||r.data.some(e=>!sameStat(cell.op,e)))throw Error("Could not verify");
-        cell.review={row:r.data[0]||null};
-      }catch(e){cell.review=null;}
-    }
+    if(lease.current!=="ok"||!state.hold||state.busy)return;
+    state.checking=true;
+    for(const cell of state.cells.values())if(cell.flight||cell.wait.length)cell.unverified=true;
     updateQueueView(state);
+    try {
+      const authorized=await confirmCoach(teamId,userId);
+      if(!queueVisible(state))return;
+      if(authorized===false){refuse();return;}
+      if(authorized!==true||lease.current!=="ok")return;
+      for(const cell of state.cells.values()){
+        if(!cell.flight&&!cell.wait.length)continue;
+        cell.unverified=true;
+        try{
+          const r=await readStatCell(cell.op);
+          if(!queueVisible(state)||lease.current!=="ok")return;
+          if(r?.error||!Array.isArray(r?.data)||r.count!==r.data.length||r.data.length>1||r.data.some(e=>!sameStat(cell.op,e)))throw Error("Could not verify");
+          const row=r.data[0]||null, flight=cell.flight;
+          cell.unverified=false;
+          const same=(a,b)=>a===null&&b===null||!!a&&!!b&&a.id===b.id&&a.value===b.value;
+          // Only a proven local non-dispatch or matching original write receipt allows automatic continuation.
+          // A value alone is not an attempt receipt. Keep every unknown flight for one explicit decision.
+          if(flight?.receipt&&same(flight.receipt,row)){commitCell(state,cell,row);continue;}
+          if(flight&&!flight.sent&&same(flight.expected,row)){cell.wait=[...flight.intents,...cell.wait];commitCell(state,cell,row);continue;}
+          if(!flight&&same(cell.confirmed,row)){cell.review=null;continue;}
+          cell.review={row};
+        }catch(e){cell.review=null;}
+      }
+    }finally{
+      state.checking=false;updateQueueView(state);
+      const again=state.recheckRequested;state.recheckRequested=!!again&&lease.current!=="ok";
+      if(queueVisible(state)&&lease.current==="ok"&&![...state.cells.values()].some(c=>c.flight||c.review||c.unverified))resumeStats();
+      if(again&&queueVisible(state)&&state.hold&&lease.current==="ok")setTimeout(()=>{if(queueVisible(state)&&state.hold&&!state.checking)recheckStats();},0);
+    }
   };
   const confirmedFlight=cell=>!!cell.flight?.receipt&&!!cell.review?.row&&cell.flight.receipt.id===cell.review.row.id&&cell.flight.receipt.value===cell.review.row.value;
   const resolveStatCell=(cell,choice)=>{
     const state=activeQueue();
-    if(!state||!queueVisible(state)||state.busy||!cell.review||lease.current!=="ok")return;
+    if(!state||!queueVisible(state)||state.busy||state.checking||!cell.review||lease.current!=="ok")return;
     const row=cell.review.row, flight=cell.flight;
-    if(choice==="apply"&&confirmedFlight(cell))return;
+    if(choice==="apply"&&cell.flight?.receipt)return;
     if(choice==="apply"&&flight)cell.wait=[...flight.intents,...cell.wait];
-    // Adopting the reviewed value resolves only disputed flight; untouched later taps remain queued.
     commitCell(state,cell,row);
-    if(![...state.cells.values()].some(c=>c.flight||c.review||c.wait.length)){state.hold=false;reviewPendingGameWrites.delete(visit.key);state.cells.clear();}
+    if(![...state.cells.values()].some(c=>c.flight||c.review||c.unverified))resumeStats();
     updateQueueView(state);
   };
   const resumeStats=()=>{
     const state=activeQueue();
-    if(!state||state.busy||lease.current!=="ok"||[...state.cells.values()].some(c=>c.flight||c.review))return;
-    state.hold=false;updateQueueView(state);runStatQueue(state);
+    if(!state||state.busy||state.checking||lease.current!=="ok"||[...state.cells.values()].some(c=>c.flight||c.review||c.unverified))return;
+    state.hold=false;
+    if(!queuedCount(state)){reviewPendingGameWrites.delete(visit.key);state.cells.clear();}
+    updateQueueView(state);
+    if(queuedCount(state))runStatQueue(state);
   };
+  // A return of connectivity can check, never silently replay an ambiguous flight.
+  useEffect(()=>{
+    const retry=()=>{const state=activeQueue();if(!state?.hold)return;if(state.checking||state.busy||lease.current!=="ok"){state.recheckRequested=true;return;}state.recheckRequested=false;recheckStats();};
+    window.addEventListener("online",retry);
+    return()=>window.removeEventListener("online",retry);
+  },[visit,authority]);
   useEffect(()=>{
     const state=activeQueue();
-    if(authority==="ok"&&state&&!state.hold&&!state.busy&&queuedCount(state))runStatQueue(state);
+    if(authority==="ok"&&state&&!state.busy){if(state.hold&&state.recheckRequested&&!state.checking){state.recheckRequested=false;recheckStats();}else if(!state.hold&&queuedCount(state))runStatQueue(state);}
   },[authority]);
 
   const activeGame = games.find((g) => g.id === activeGameId) || null;
@@ -5358,14 +5386,14 @@ function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
           , pendingCount>0 && React.createElement("div",{className:"lock-note","role":"status"},pendingCount+" unsaved stat change(s). Gold values are pending, not confirmed.")
           , writeHeld && React.createElement("div",{className:"card","role":"status"},
               React.createElement("div",{className:"lock-note"},"Stat save held. All entered changes remain pending; nothing automatically resent."),
-              React.createElement("button",{className:"small-btn",onClick:recheckStats},"Check saved totals"),
+              React.createElement("button",{className:"small-btn",disabled:!!activeQueue()?.checking,onClick:recheckStats},activeQueue()?.checking?"Checking…":"Check saved totals"),
               [...(activeQueue()?.cells.values()||[])].filter(c=>c.review).map(c=>React.createElement("div",{key:c.op.key,className:"lock-note"},
                 (gamePlayers.find(p=>p.id===c.op.player)?.name||"Player")+" · "+(categories.find(x=>x.id===c.op.cat)?.name||"Stat")+" — saved "+(c.review.row?.value??0)+", pending "+cellTarget(c),
-                c.flight?React.createElement("div",null,confirmedFlight(c)?"The interrupted batch is confirmed saved; keep the saved value.":"The interrupted batch may have saved. Choose how to resolve it before retrying."):
+                c.flight?React.createElement("div",null,c.flight.receipt?"The interrupted batch was confirmed saved, but the current total changed. Review the current total.":c.flight.sent?"The interrupted batch may have saved. Choose how to resolve it before retrying.":"This batch was not sent. The saved total changed; review before continuing."):
                 React.createElement("div",null,"These later taps were not sent."),
-                React.createElement("button",{className:"small-btn",onClick:()=>resolveStatCell(c,"adopt")},"Keep saved value"),
-                c.flight&&!confirmedFlight(c)&&React.createElement("button",{className:"small-btn",onClick:()=>resolveStatCell(c,"apply")},"Apply interrupted taps again after review"))),
-              React.createElement("button",{className:"small-btn",disabled:!activeQueue()||[...activeQueue().cells.values()].some(c=>c.flight||c.review),onClick:resumeStats},"Resume remaining taps"))
+                React.createElement("button",{className:"small-btn",disabled:!!activeQueue()?.checking,onClick:()=>resolveStatCell(c,"adopt")},"Keep saved total & continue"),
+                c.flight&&!c.flight.receipt&&React.createElement("button",{className:"small-btn",disabled:!!activeQueue()?.checking,onClick:()=>resolveStatCell(c,"apply")},"Apply interrupted taps & continue"))),
+              React.createElement("button",{className:"small-btn",disabled:!activeQueue()||!!activeQueue()?.checking||[...activeQueue().cells.values()].some(c=>c.flight||c.review||c.unverified),onClick:resumeStats},"Resume remaining taps"))
           , !dataReady && React.createElement("div",{className:"card"},React.createElement("div",{className:"lock-note"},"Game stats could not be verified. Stat entry is held until both reads succeed."),React.createElement("button",{className:"generate-btn",onClick:recheckStats},"Check game stats"))
           , dataReady && categories.length > 0 && gamePlayers.length > 0 && (
             React.createElement('div', { className: "card",}
