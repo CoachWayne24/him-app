@@ -2559,7 +2559,7 @@ function GroupsHub({ session, onSignOut, initialView }) {
     setBusy(true);
     try {
       // The server checks the code and always joins as a parent. Trying again is safe: it never adds a second membership.
-      const { data, error } = await sb.rpc("him_join_team", { _invite_code: joinPreview.code, _player_name: joinPlayerName.trim() || null });
+      const { data, error } = await sb.rpc("him_join_team", { _invite_code: joinPreview.code, _player_name: joinPlayerName.trim() || null, _expected_user: userId });
       if (error && error.code === "PGRST202") throw new Error("Joining isn't available right now. Please try again later.");
       if (error) throw error;
       if (!Array.isArray(data) || data.length !== 1 || data[0].team_id !== joinPreview.id || data[0].user_id !== userId) throw new Error("We couldn't confirm that you joined. Please try again.");
@@ -3608,7 +3608,7 @@ function GroupsTab({ onSignedUp, initialView }) {
   }
   if (session === undefined) return React.createElement('div', { className: "loading-row",}, "Checking login…" );
   if (session === null) return React.createElement(AuthBox, { onAuthed: setSession, onSignedUp: onSignedUp,} );
-  return React.createElement(GroupsHub, { session: session, onSignOut: () => sb.auth.signOut(), initialView: initialView,} );
+  return React.createElement(GroupsHub, { key: session.user.id, session: session, onSignOut: () => sb.auth.signOut(), initialView: initialView,} );
 }
 
 const DAY_KEYS = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
@@ -4086,14 +4086,14 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
             , React.createElement('div', { style: { marginTop: 20, paddingTop: 16, borderTop: "1px solid #2A2118" },}
               , React.createElement('label', { className: "field-label", style: { marginBottom: 8 },}, "Let Your Kid Sync From Their Own Device"       )
               , React.createElement('div', { className: "lock-note", style: { marginBottom: 10 },}, "No login needed for them — generate a code once, then they type it in on their own phone under Player → Leaderboard."                      )
-              , codeUnknown && React.createElement('div', { className: "lock-note", role: "status", style: { marginBottom: 10 },}, "We couldn't check for an existing code. A new code would replace it, so refresh first if you already use one.")
+              , codeUnknown && React.createElement('div', { className: "lock-note", role: "status", style: { marginBottom: 10 },}, "We couldn't check for an existing code. Refresh to try again before making a new one.")
               , syncCode ? (
                 React.createElement(React.Fragment, null
                   , React.createElement('div', { className: "share-code", style: { marginBottom: 10 },}, syncCode)
                   , React.createElement('button', { className: "generate-btn secondary" , disabled: generatingCode, onClick: generateSyncCode,}, generatingCode ? "Generating…" : "Generate a New Code")
                 )
               ) : (
-                React.createElement('button', { className: "generate-btn", disabled: generatingCode, onClick: generateSyncCode,}, generatingCode ? "Generating…" : "Generate Kid Sync Code")
+                React.createElement('button', { className: "generate-btn", disabled: generatingCode || codeUnknown, onClick: generateSyncCode,}, generatingCode ? "Generating…" : "Generate Kid Sync Code")
               )
             )
           )
