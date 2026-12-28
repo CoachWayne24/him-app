@@ -4800,8 +4800,48 @@ function RotationBuilder({ teamId, teamName, userId }) {
 
 const STAT_PRESET_CATEGORIES = ["PTS", "REB", "AST", "STL", "BLK", "TO", "Fouls"];
 
-function GameStatsTool({ teamId, teamName, userId }) {
+const reviewPendingGameWrites = new Map();
+function ScopedGameStats({teamId,teamName,userId}) {
+  const [authority,setAuthority]=useState("checking");
+  const [hasVerified,setHasVerified]=useState(false);
+  const turn=useRef(0),alive=useRef(true),lease=useRef("checking");
+  const recheck=useCallback(async()=>{
+    const tag=++turn.current;lease.current="checking";setAuthority("checking");
+    const verified=await confirmCoach(teamId,userId);
+    if(!alive.current||tag!==turn.current)return;
+    const next=verified===true?"ok":verified===false?"denied":"unknown";
+    lease.current=next;setAuthority(next);
+    if(verified===true)setHasVerified(true);
+    else if(verified===false)setHasVerified(false);
+  },[teamId,userId]);
+  React.useLayoutEffect(()=>{
+    alive.current=true;recheck();
+    const visible=()=>{if(document.visibilityState==="visible")recheck();};
+    window.addEventListener("focus",recheck);window.addEventListener("online",recheck);document.addEventListener("visibilitychange",visible);
+    return()=>{alive.current=false;lease.current="denied";++turn.current;window.removeEventListener("focus",recheck);window.removeEventListener("online",recheck);document.removeEventListener("visibilitychange",visible);};
+  },[recheck]);
+  return React.createElement(React.Fragment,null,
+    authority!=="ok"&&React.createElement('div',{className:"card lock-card","role":"status"},React.createElement('div',{className:"lock-title"},authority==="checking"?"Checking coach access…":authority==="unknown"?"Connection unknown — unsaved stats held":"Game Stats access unavailable"),
+      authority!=="checking"&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:recheck},"Check coach access again")),
+    hasVerified&&React.createElement('div',{hidden:authority==="unknown"||authority==="denied",style:authority==="unknown"||authority==="denied"?{display:"none"}:undefined},React.createElement(GameStatsTool,{teamId,teamName,userId,authority,lease,refuse:()=>{++turn.current;lease.current="denied";setAuthority("denied");setHasVerified(false);}})));
+}
+function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
   const [roster, setRoster] = useState([]);
+  const [listStatus,setListStatus]=useState({categories:"checking",roster:"checking",games:"checking"});
+  const listSeq=useRef({categories:0,roster:0,games:0});
+  const listReady=Object.values(listStatus).every(x=>x==="ok");
+  const listRead=async(name,query,valid,apply)=>{
+    const tag=++listSeq.current[name];
+    const live=()=>alive.current&&listSeq.current[name]===tag;
+    setListStatus(old=>({...old,[name]:"checking"}));
+    try{
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Access unavailable");
+      const r=await query();
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Access unavailable");
+      if(r?.error||!Array.isArray(r.data)||!valid(r)||new Set(r.data.map(x=>x?.id)).size!==r.data.length||r.data.some(x=>!x||typeof x.id!=="string"||!x.id||x.team_id!==teamId))throw Error("Data unavailable");
+      apply(r.data);setListStatus(old=>({...old,[name]:"ok"}));
+    }catch(e){if(live()){apply([]);setListStatus(old=>({...old,[name]:"held"}));}}
+  };
   const [categories, setCategories] = useState([]);
   const [categoriesLoaded, setCategoriesLoaded] = useState(false);
   const [newCategoryName, setNewCategoryName] = useState("");
@@ -4827,23 +4867,57 @@ function GameStatsTool({ teamId, teamName, userId }) {
   const [teamScoreDraft, setTeamScoreDraft] = useState("");
   const [oppScoreDraft, setOppScoreDraft] = useState("");
   const [savingScore, setSavingScore] = useState(false);
+  const scopeKey=JSON.stringify([teamId,userId,activeGameId]);
+  const visitRef=useRef({key:scopeKey,generation:0});
+  if(visitRef.current.key!==scopeKey)visitRef.current={key:scopeKey,generation:visitRef.current.generation+1};
+  const visit=visitRef.current;
+  const alive=useRef(false);
+  useEffect(()=>{alive.current=true;return()=>{alive.current=false;};},[]);
+  const entrySeq=useRef(0),playerSeq=useRef(0);
+  const [verifiedEntries,setVerifiedEntries]=useState(null);
+  const [verifiedPlayers,setVerifiedPlayers]=useState(null);
+  const writeRef=useRef({visit:null,cells:new Map(),busy:false,hold:false});
+  const [pendingCount,setPendingCount]=useState(0);
+  const [writeHeld,setWriteHeld]=useState(false);
+  const entrySnapshot=useRef(entries);entrySnapshot.current=entries;
+  const [queueRevision,bumpQueueRevision]=useState(0);
+  const refreshQueue=()=>bumpQueueRevision(v=>v+1);
+  const cellTarget=(cell)=>[...(cell.flight?.intents||[]),...cell.wait].reduce((n,op)=>Math.max(0,op.kind==="set"?op.value:n+op.value),cell.confirmed?.value??0);
+  const activeQueue=()=>writeRef.current.visit===visit?writeRef.current:null;
+  const pendingCell=(key)=>activeQueue()?.cells.get(key);
+  const currentValue=(key)=>pendingCell(key)?cellTarget(pendingCell(key)):entrySnapshot.current[key]?.value??0;
+  const queuedCount=state=>[...(state.cells||new Map()).values()].reduce((n,c)=>n+c.wait.length+(c.flight?.intents.length||0),0);
+  const queueVisible=state=>alive.current&&visitRef.current===state.visit&&writeRef.current===state;
+  const updateQueueView=state=>{if(queueVisible(state)){setPendingCount(queuedCount(state));setWriteHeld(state.hold);refreshQueue();}};
+  const setHold=state=>{state.hold=true;updateQueueView(state);};
+  useEffect(()=>{
+    const prior=reviewPendingGameWrites.get(scopeKey);
+    if(prior&&!prior.busy){prior.visit=visit;prior.hold=true;writeRef.current=prior;updateQueueView(prior);}
+    else{setPendingCount(0);setWriteHeld(!!prior);}
+    return()=>{const state=writeRef.current;if(state.visit===visit&&queuedCount(state)){state.hold=true;}};
+  },[visit]);
+  const editGate=useRef(false);
+  const currentCoachForEdit=async()=>listReady&&alive.current&&visitRef.current===visit&&await confirmCoach(teamId,userId)===true&&alive.current&&visitRef.current===visit;
+  const dataReady=listReady&&activeGameId!==null&&verifiedEntries===visit&&verifiedPlayers===visit&&entriesLoaded&&gamePlayersLoaded;
+
 
   const loadCategories = useCallback(async () => {
     setCategoriesLoaded(false);
-    const { data } = await sb.from("stat_categories").select("*").eq("team_id", teamId).order("sort_order");
-    setCategories(data || []);
-    setCategoriesLoaded(true);
-  }, [teamId]);
+    await listRead("categories",()=>sb.from("stat_categories").select("*",{count:"exact"}).eq("team_id",teamId).order("sort_order"),
+      r=>r.count===r.data.length&&r.data.every(x=>typeof x?.name==="string"),setCategories);
+    if(alive.current)setCategoriesLoaded(true);
+  }, [teamId,userId]);
   useEffect(() => { loadCategories(); }, [loadCategories]);
 
-  useEffect(() => {
-    (async () => {
-      const { data } = await sb.from("team_roster").select("*").eq("team_id", teamId).order("created_at");
-      setRoster(data || []);
-    })();
-  }, [teamId]);
+  const loadRosterForStats=useCallback(()=>listRead("roster",()=>sb.from("team_roster").select("*",{count:"exact"}).eq("team_id",teamId).order("created_at"),
+    r=>r.count===r.data.length&&r.data.every(x=>typeof x?.name==="string"),setRoster),[teamId,userId]);
+  useEffect(()=>{loadRosterForStats();},[loadRosterForStats]);
 
   const addPresetCategories = async () => {
+    if(editGate.current||writeRef.current.busy||queuedCount(writeRef.current)||lease.current!=="ok")return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     setBusy(true);
     try {
       const rows = STAT_PRESET_CATEGORIES.map((name, i) => ({ team_id: teamId, name, sort_order: i, created_by: userId }));
@@ -4852,9 +4926,14 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not add categories.");
     } finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const addCategory = async () => {
+    if(editGate.current||writeRef.current.busy||queuedCount(writeRef.current)||lease.current!=="ok")return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     if (!newCategoryName.trim()) return;
     setBusy(true);
     try {
@@ -4865,24 +4944,34 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not add category.");
     } finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const removeCategory = async (id) => {
+    if(editGate.current||writeRef.current.busy||queuedCount(writeRef.current)||lease.current!=="ok")return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     setBusy(true);
     try { await sb.from("stat_categories").delete().eq("id", id); await loadCategories(); }
     catch (ex) { alert(ex.message || "Could not remove category."); }
     finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const loadGames = useCallback(async () => {
     setGamesLoaded(false);
-    const { data } = await sb.from("games").select("*").eq("team_id", teamId).order("game_date", { ascending: false }).limit(20);
-    setGames(data || []);
-    setGamesLoaded(true);
-  }, [teamId]);
+    await listRead("games",()=>sb.from("games").select("*",{count:"exact"}).eq("team_id",teamId).order("game_date",{ascending:false}).limit(20),
+      r=>Number.isSafeInteger(r.count)&&r.count>=0&&r.data.length===Math.min(20,r.count)&&r.data.every(x=>typeof x?.game_date==="string"&&/^\d{4}-\d{2}-\d{2}$/.test(x.game_date)),setGames);
+    if(alive.current)setGamesLoaded(true);
+  }, [teamId,userId]);
   useEffect(() => { loadGames(); }, [loadGames]);
 
   const createGame = async () => {
+    if(editGate.current||writeRef.current.busy||queuedCount(writeRef.current)||lease.current!=="ok")return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     setBusy(true);
     try {
       const { data, error } = await sb.from("games").insert({ team_id: teamId, opponent_name: newOpponent.trim() || null, game_date: newGameDate, created_by: userId }).select().single();
@@ -4893,38 +4982,69 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not create game.");
     } finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const loadGamePlayers = useCallback(async () => {
-    if (!activeGameId) { setGamePlayers([]); setGamePlayersLoaded(true); return; }
-    setGamePlayersLoaded(false);
-    const { data } = await sb.from("game_players").select("*").eq("game_id", activeGameId).order("created_at");
-    setGamePlayers(data || []);
-    setGamePlayersLoaded(true);
-  }, [activeGameId]);
-  useEffect(() => { loadGamePlayers(); setSelectedPlayerId(null); }, [loadGamePlayers]);
+    const captured=visitRef.current;
+    if(captured.key!==JSON.stringify([teamId,userId,activeGameId]))return;
+    const request=++playerSeq.current;
+    const live=()=>alive.current&&visitRef.current===captured&&playerSeq.current===request;
+    if(!activeGameId){setGamePlayers([]);setGamePlayersLoaded(true);setVerifiedPlayers(null);return;}
+    setGamePlayersLoaded(false);setVerifiedPlayers(null);
+    try{
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Players unavailable");
+      const r=await sb.from("game_players").select("*",{count:"exact"}).eq("game_id",activeGameId).eq("team_id",teamId).order("created_at");
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Players unavailable");
+      if(r?.error||!Array.isArray(r?.data)||r.count!==r.data.length)throw Error("Players unavailable");
+      const ids=new Set();
+      for(const x of r.data){if(!x||typeof x.id!=="string"||ids.has(x.id)||x.game_id!==activeGameId||x.team_id!==teamId||!["us","opponent"].includes(x.side))throw Error("Players unavailable");ids.add(x.id);}
+      setGamePlayers(r.data);setVerifiedPlayers(captured);
+    }catch(e){if(live())setGamePlayers([]);}
+    finally{if(live())setGamePlayersLoaded(true);}
+  },[teamId,userId,activeGameId]);
+  useEffect(()=>{loadGamePlayers();setSelectedPlayerId(null);},[loadGamePlayers]);
 
   const loadEntries = useCallback(async () => {
-    if (!activeGameId) { setEntries({}); setEntriesLoaded(true); return; }
-    setEntriesLoaded(false);
-    const { data } = await sb.from("game_stat_entries").select("*").eq("game_id", activeGameId);
-    const map = {};
-    (data || []).forEach((e) => { map[`${e.game_player_id}:${e.category_id}`] = { id: e.id, value: e.value }; });
-    setEntries(map);
-    setEntriesLoaded(true);
-  }, [activeGameId]);
-  useEffect(() => { loadEntries(); }, [loadEntries]);
+    const captured=visitRef.current;
+    if(captured.key!==JSON.stringify([teamId,userId,activeGameId]))return;
+    const prior=reviewPendingGameWrites.get(captured.key);
+    if(prior&&prior.visit!==captured){setVerifiedEntries(null);setEntriesLoaded(true);setWriteHeld(true);return;}
+    if(writeRef.current.visit===captured&&writeRef.current.busy)return;
+    const request=++entrySeq.current;
+    const live=()=>alive.current&&visitRef.current===captured&&entrySeq.current===request;
+    if(!activeGameId){setEntries({});setEntriesLoaded(true);setVerifiedEntries(null);return;}
+    const wasVerified=verifiedEntries===captured;
+    if(!wasVerified){setEntriesLoaded(false);setVerifiedEntries(null);}
+    try{
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Stats unavailable");
+      const r=await sb.from("game_stat_entries").select("*",{count:"exact"}).eq("game_id",activeGameId).eq("team_id",teamId);
+      if(await confirmCoach(teamId,userId)!==true||!live())throw Error("Stats unavailable");
+      if(r?.error||!Array.isArray(r?.data)||r.count!==r.data.length)throw Error("Stats unavailable");
+      const map={},ids=new Set();
+      for(const e of r.data){
+        if(!e||typeof e.id!=="string"||ids.has(e.id)||e.game_id!==activeGameId||e.team_id!==teamId||typeof e.game_player_id!=="string"||typeof e.category_id!=="string"||!Number.isSafeInteger(e.value)||e.value<0)throw Error("Stats unavailable");
+        const k=e.game_player_id+":"+e.category_id;
+        if(Object.prototype.hasOwnProperty.call(map,k))throw Error("Stats unavailable");
+        ids.add(e.id);map[k]={id:e.id,value:e.value};
+      }
+      setEntries(map);setVerifiedEntries(captured);
+    }catch(e){if(live()){setEntries({});setVerifiedEntries(null);}}
+    finally{if(live())setEntriesLoaded(true);}
+  },[teamId,userId,activeGameId]);
+  useEffect(()=>{loadEntries();},[loadEntries]);
 
   useEffect(() => {
     if (!activeGameId) return;
-    const channel = sb
-      .channel(`stats-${activeGameId}`)
-      .on("postgres_changes", { event: "*", schema: "public", table: "game_stat_entries", filter: `game_id=eq.${activeGameId}` }, () => { loadEntries(); })
-      .subscribe();
-    return () => { sb.removeChannel(channel); };
+    let channel=null;try{channel=sb.channel(`stats-${activeGameId}`).on("postgres_changes", { event: "*", schema: "public", table: "game_stat_entries", filter: `game_id=eq.${activeGameId}` }, () => { loadEntries(); }).subscribe();}catch(e){}
+    return () => { if(channel)try{sb.removeChannel(channel);}catch(e){} };
   }, [activeGameId, loadEntries]);
 
   const addGamePlayer = async (side) => {
+    if(editGate.current||writeRef.current.busy||queuedCount(writeRef.current)||lease.current!=="ok")return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     setBusy(true);
     try {
       let payload;
@@ -4943,16 +5063,26 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not add player.");
     } finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const removeGamePlayer = async (id) => {
+    if(editGate.current||writeRef.current.busy||queuedCount(writeRef.current)||lease.current!=="ok")return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     setBusy(true);
     try { await sb.from("game_players").delete().eq("id", id); await loadGamePlayers(); if (selectedPlayerId === id) setSelectedPlayerId(null); }
     catch (ex) { alert(ex.message || "Could not remove player."); }
     finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
   const addFullRoster = async () => {
+    if(editGate.current||writeRef.current.busy||queuedCount(writeRef.current)||lease.current!=="ok")return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     const toAdd = roster.filter((r) => !rosterIdsInGame.has(r.id));
     if (toAdd.length === 0) return;
     setBusy(true);
@@ -4964,38 +5094,139 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not add the full roster.");
     } finally { setBusy(false); }
+    }finally{editGate.current=false;}
   };
 
-  const setStat = async (gamePlayerId, categoryId, newValue) => {
-    const clamped = Math.max(0, newValue);
-    const key = `${gamePlayerId}:${categoryId}`;
-    setEntries((prev) => ({ ...prev, [key]: { id: _optionalChain([prev, 'access', _62 => _62[key], 'optionalAccess', _63 => _63.id]), value: clamped } }));
-    try {
-      const { error } = await sb.from("game_stat_entries").upsert(
-        { game_id: activeGameId, team_id: teamId, game_player_id: gamePlayerId, category_id: categoryId, value: clamped, updated_at: new Date().toISOString() },
-        { onConflict: "game_player_id,category_id" }
-      );
-      if (error) throw error;
-    } catch (ex) {
-      alert(ex.message || "Could not save stat.");
+  const readStatCell=op=>sb.from("game_stat_entries").select("id,game_id,team_id,game_player_id,category_id,value",{count:"exact"}).eq("game_id",op.game).eq("team_id",op.team).eq("game_player_id",op.player).eq("category_id",op.cat);
+  const sameStat=(op,e)=>!!e&&typeof e.id==="string"&&e.id&&e.game_id===op.game&&e.team_id===op.team&&e.game_player_id===op.player&&e.category_id===op.cat&&Number.isSafeInteger(e.value)&&e.value>=0;
+  const commitCell=(state,cell,e)=>{
+    cell.confirmed=e?{id:e.id,value:e.value}:null;
+    cell.flight=null;cell.review=null;
+    if(queueVisible(state)){const map={...entrySnapshot.current};if(e)map[cell.op.key]=cell.confirmed;else delete map[cell.op.key];entrySnapshot.current=map;setEntries(map);}
+    updateQueueView(state);
+  };
+  const runStatQueue=async(state)=>{
+    if(state.busy||state.hold||lease.current!=="ok"||!queueVisible(state))return;
+    state.busy=true;updateQueueView(state);
+    const live=()=>queueVisible(state)&&lease.current!=="denied"&&lease.current!=="unknown";
+    try{
+      while(!state.hold){
+        if(!live()){setHold(state);break;}
+        if(lease.current!=="ok")break;
+        // Collapse every currently pending tap for one cell, with tap-order clamp semantics.
+        const cell=[...state.cells.values()].find(c=>c.wait.length>0&&!c.flight);
+        if(!cell)break;
+        const op=cell.op;
+        const auth=await confirmCoach(op.team,op.actor);
+        if(auth!==true||!live()){setHold(state);if(auth===false&&queueVisible(state))refuse();break;}
+        if(lease.current!=="ok")break;
+        const intents=cell.wait.splice(0);
+        if(!intents.length)continue;
+        const expected=cell.confirmed;
+        const value=intents.reduce((n,x)=>Math.max(0,x.kind==="set"?x.value:n+x.value),expected?.value??0);
+        if(value===(expected?.value??0)){updateQueueView(state);continue;}
+        const flight={intents,expected,value,sent:false};
+        cell.flight=flight;updateQueueView(state);
+        const fields="id,game_id,team_id,game_player_id,category_id,value";
+        try{
+          if(!live()||lease.current!=="ok")throw Error("Scope changed before send");
+          flight.sent=true;
+          const values={value,updated_at:new Date().toISOString()};
+          const w=expected
+            ?await sb.from("game_stat_entries").update(values).eq("id",expected.id).eq("game_id",op.game).eq("team_id",op.team).eq("game_player_id",op.player).eq("category_id",op.cat).eq("value",expected.value).select(fields)
+            :await sb.from("game_stat_entries").insert({...values,game_id:op.game,team_id:op.team,game_player_id:op.player,category_id:op.cat}).select(fields);
+          const e=w?.data?.[0];
+          if(w?.error||!Array.isArray(w?.data)||w.data.length!==1||!sameStat(op,e)||e.value!==value||(expected&&e.id!==expected.id))throw Error("Stat not confirmed");
+          // Matching returned row is a receipt; old scopes do not update current UI.
+          if(!live()){flight.receipt=e;setHold(state);break;}
+          commitCell(state,cell,e);
+        }catch(e){setHold(state);break;}
+      }
+    }finally{
+      state.busy=false;
+      if(!queuedCount(state)&&!state.hold){reviewPendingGameWrites.delete(state.visit.key);state.cells.clear();}
+      updateQueueView(state);
+      if(queueVisible(state)&&!state.hold&&lease.current==="ok"&&queuedCount(state))runStatQueue(state);
     }
   };
-
-  const bumpStat = (gamePlayerId, categoryId, delta) => {
-    const current = _optionalChain([entries, 'access', _64 => _64[`${gamePlayerId}:${categoryId}`], 'optionalAccess', _65 => _65.value]) || 0;
-    setStat(gamePlayerId, categoryId, current + delta);
+  const enqueueStat=(gamePlayerId,categoryId,kind,value)=>{
+    if(editGate.current||!dataReady||visitRef.current!==visit||lease.current==="unknown"||lease.current==="denied"||!gamePlayers.some(p=>p.id===gamePlayerId&&p.game_id===activeGameId&&p.team_id===teamId)||!categories.some(c=>c.id===categoryId&&c.team_id===teamId)||!Number.isSafeInteger(value))return;
+    let state=activeQueue();
+    const old=reviewPendingGameWrites.get(visit.key);
+    if(old&&old.visit!==visit)return;
+    if(!state){state={visit,cells:new Map(),busy:false,hold:false};writeRef.current=state;}
+    const key=gamePlayerId+":"+categoryId;
+    let cell=state.cells.get(key);
+    if(!cell){cell={op:{game:activeGameId,team:teamId,actor:userId,player:gamePlayerId,cat:categoryId,key},confirmed:entrySnapshot.current[key]||null,wait:[],flight:null,review:null};state.cells.set(key,cell);}
+    cell.wait.push({kind,value});cell.review=null;
+    reviewPendingGameWrites.set(visit.key,state);
+    ++entrySeq.current;updateQueueView(state);
+    if(lease.current==="ok"&&!state.hold)runStatQueue(state);
   };
+  const setStat=(player,cat,value)=>enqueueStat(player,cat,"set",Math.max(0,value));
+  const bumpStat=(player,cat,delta)=>enqueueStat(player,cat,"delta",delta);
+  const recheckStats=async()=>{
+    const old=reviewPendingGameWrites.get(visit.key);
+    if(old?.busy)return;
+    if(old&&old.visit!==visit){old.visit=visit;old.hold=true;writeRef.current=old;}
+    const state=activeQueue();
+    if(!state||!queuedCount(state)){
+      if(state){state.hold=false;reviewPendingGameWrites.delete(visit.key);updateQueueView(state);}
+      loadGamePlayers();loadEntries();return;
+    }
+    if(lease.current!=="ok")return;
+    const authorized=await confirmCoach(teamId,userId);
+    if(!queueVisible(state))return;
+    if(authorized===false){refuse();return;}
+    if(authorized!==true||lease.current!=="ok")return;
+    for(const cell of state.cells.values()){
+      if(!cell.flight&&!cell.wait.length)continue;
+      try{
+        const r=await readStatCell(cell.op);
+        if(!queueVisible(state)||lease.current!=="ok")return;
+        if(r?.error||!Array.isArray(r?.data)||r.count!==r.data.length||r.data.length>1||r.data.some(e=>!sameStat(cell.op,e)))throw Error("Could not verify");
+        cell.review={row:r.data[0]||null};
+      }catch(e){cell.review=null;}
+    }
+    updateQueueView(state);
+  };
+  const confirmedFlight=cell=>!!cell.flight?.receipt&&!!cell.review?.row&&cell.flight.receipt.id===cell.review.row.id&&cell.flight.receipt.value===cell.review.row.value;
+  const resolveStatCell=(cell,choice)=>{
+    const state=activeQueue();
+    if(!state||!queueVisible(state)||state.busy||!cell.review||lease.current!=="ok")return;
+    const row=cell.review.row, flight=cell.flight;
+    if(choice==="apply"&&confirmedFlight(cell))return;
+    if(choice==="apply"&&flight)cell.wait=[...flight.intents,...cell.wait];
+    // Adopting the reviewed value resolves only disputed flight; untouched later taps remain queued.
+    commitCell(state,cell,row);
+    if(![...state.cells.values()].some(c=>c.flight||c.review||c.wait.length)){state.hold=false;reviewPendingGameWrites.delete(visit.key);state.cells.clear();}
+    updateQueueView(state);
+  };
+  const resumeStats=()=>{
+    const state=activeQueue();
+    if(!state||state.busy||lease.current!=="ok"||[...state.cells.values()].some(c=>c.flight||c.review))return;
+    state.hold=false;updateQueueView(state);runStatQueue(state);
+  };
+  useEffect(()=>{
+    const state=activeQueue();
+    if(authority==="ok"&&state&&!state.hold&&!state.busy&&queuedCount(state))runStatQueue(state);
+  },[authority]);
 
   const activeGame = games.find((g) => g.id === activeGameId) || null;
-  const usPlayers = gamePlayers.filter((p) => p.side === "us");
-  const oppPlayers = gamePlayers.filter((p) => p.side === "opponent");
-  const selectedPlayer = gamePlayers.find((p) => p.id === selectedPlayerId) || null;
+  const scopedPlayers=verifiedPlayers===visit?gamePlayers:[];
+  const usPlayers = scopedPlayers.filter((p) => p.side === "us");
+  const oppPlayers = scopedPlayers.filter((p) => p.side === "opponent");
+  const selectedPlayer = scopedPlayers.find((p) => p.id === selectedPlayerId) || null;
   const rosterIdsInGame = new Set(usPlayers.map((p) => p.roster_id).filter(Boolean));
 
   useEffect(() => { setGameNoteDraft(_optionalChain([activeGame, 'optionalAccess', _66 => _66.notes]) || ""); }, [activeGameId]); // eslint-disable-line
   useEffect(() => { setTeamScoreDraft(_nullishCoalesce(_optionalChain([activeGame, 'optionalAccess', _67 => _67.team_score]), () => ( ""))); setOppScoreDraft(_nullishCoalesce(_optionalChain([activeGame, 'optionalAccess', _68 => _68.opponent_score]), () => ( ""))); }, [activeGameId]); // eslint-disable-line
 
   const saveGameNotes = async () => {
+    if(editGate.current||writeRef.current.busy||queuedCount(writeRef.current)||lease.current!=="ok")return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     if (!activeGameId) return;
     setSavingGameNote(true);
     try {
@@ -5005,9 +5236,14 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not save notes.");
     } finally { setSavingGameNote(false); }
+    }finally{editGate.current=false;}
   };
 
   const saveFinalScore = async () => {
+    if(editGate.current||writeRef.current.busy||queuedCount(writeRef.current)||lease.current!=="ok")return;
+    editGate.current=true;
+    try{
+      if(!await currentCoachForEdit())return;
     if (!activeGameId) return;
     setSavingScore(true);
     try {
@@ -5020,8 +5256,12 @@ function GameStatsTool({ teamId, teamName, userId }) {
     } catch (ex) {
       alert(ex.message || "Could not save the score.");
     } finally { setSavingScore(false); }
+    }finally{editGate.current=false;}
   };
 
+  if(!listReady)return React.createElement('div',{className:"card lock-card",role:"status"},
+    React.createElement('div',{className:"lock-title"},Object.values(listStatus).includes("held")?"Game Stats data unavailable":"Checking Game Stats…"),
+    Object.values(listStatus).includes("held")&&React.createElement('button',{className:"small-btn",style:{minHeight:44},onClick:()=>{loadCategories();loadRosterForStats();loadGames();}},"Check game lists again"));
   return (
     React.createElement('div', null
       , React.createElement('div', { className: "card",}
@@ -5115,7 +5355,19 @@ function GameStatsTool({ teamId, teamName, userId }) {
             )
           )
 
-          , categories.length > 0 && gamePlayers.length > 0 && (
+          , pendingCount>0 && React.createElement("div",{className:"lock-note","role":"status"},pendingCount+" unsaved stat change(s). Gold values are pending, not confirmed.")
+          , writeHeld && React.createElement("div",{className:"card","role":"status"},
+              React.createElement("div",{className:"lock-note"},"Stat save held. All entered changes remain pending; nothing automatically resent."),
+              React.createElement("button",{className:"small-btn",onClick:recheckStats},"Check saved totals"),
+              [...(activeQueue()?.cells.values()||[])].filter(c=>c.review).map(c=>React.createElement("div",{key:c.op.key,className:"lock-note"},
+                (gamePlayers.find(p=>p.id===c.op.player)?.name||"Player")+" · "+(categories.find(x=>x.id===c.op.cat)?.name||"Stat")+" — saved "+(c.review.row?.value??0)+", pending "+cellTarget(c),
+                c.flight?React.createElement("div",null,confirmedFlight(c)?"The interrupted batch is confirmed saved; keep the saved value.":"The interrupted batch may have saved. Choose how to resolve it before retrying."):
+                React.createElement("div",null,"These later taps were not sent."),
+                React.createElement("button",{className:"small-btn",onClick:()=>resolveStatCell(c,"adopt")},"Keep saved value"),
+                c.flight&&!confirmedFlight(c)&&React.createElement("button",{className:"small-btn",onClick:()=>resolveStatCell(c,"apply")},"Apply interrupted taps again after review"))),
+              React.createElement("button",{className:"small-btn",disabled:!activeQueue()||[...activeQueue().cells.values()].some(c=>c.flight||c.review),onClick:resumeStats},"Resume remaining taps"))
+          , !dataReady && React.createElement("div",{className:"card"},React.createElement("div",{className:"lock-note"},"Game stats could not be verified. Stat entry is held until both reads succeed."),React.createElement("button",{className:"generate-btn",onClick:recheckStats},"Check game stats"))
+          , dataReady && categories.length > 0 && gamePlayers.length > 0 && (
             React.createElement('div', { className: "card",}
               , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Live Stat Entry — Who Did Something?"      )
               , React.createElement('div', { className: "chip-row", style: { marginBottom: 14 },}
@@ -5128,12 +5380,12 @@ function GameStatsTool({ teamId, teamName, userId }) {
               , selectedPlayer ? (
                 React.createElement('div', null
                   , categories.map((c) => {
-                    const val = _optionalChain([entries, 'access', _69 => _69[`${selectedPlayer.id}:${c.id}`], 'optionalAccess', _70 => _70.value]) || 0;
+                    const key=selectedPlayer.id+":"+c.id,cell=pendingCell(key),isPending=!!cell&&(cell.wait.length>0||!!cell.flight),val=currentValue(key);
                     return (
                       React.createElement('div', { key: c.id, className: "stat-btn-row",}
                         , React.createElement('div', { className: "stat-btn-name",}, c.name)
                         , React.createElement('button', { className: "stat-round-btn", onClick: () => bumpStat(selectedPlayer.id, c.id, -1),}, "−")
-                        , React.createElement('div', { className: "stat-btn-val",}, val)
+                        , React.createElement('div', { className: "stat-btn-val", "aria-label":isPending?"Pending value "+val:"Confirmed value "+val,style:isPending?{color:"#D9AE3F"}:undefined,}, val)
                         , React.createElement('button', { className: "stat-round-btn", onClick: () => bumpStat(selectedPlayer.id, c.id, 1),}, "+")
                       )
                     );
@@ -5145,7 +5397,7 @@ function GameStatsTool({ teamId, teamName, userId }) {
             )
           )
 
-          , categories.length > 0 && gamePlayers.length > 0 && (
+          , dataReady && categories.length > 0 && gamePlayers.length > 0 && (
             React.createElement('div', { className: "card",}
               , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Full Box Score (editable)"   )
               , React.createElement('div', { className: "stat-table-wrap",}
@@ -5161,10 +5413,12 @@ function GameStatsTool({ teamId, teamName, userId }) {
                       React.createElement('tr', { key: p.id,}
                         , React.createElement('td', null, p.side === "opponent" ? "🔸 " : "", p.jersey_number ? `#${p.jersey_number} ` : "", p.name)
                         , categories.map((c) => {
-                          const val = _optionalChain([entries, 'access', _71 => _71[`${p.id}:${c.id}`], 'optionalAccess', _72 => _72.value]) || 0;
+                          const cellKey=p.id+":"+c.id, state=writeRef.current;
+                          const cell=pendingCell(cellKey),isPending=!!cell&&(cell.wait.length>0||!!cell.flight);
+                          const val=currentValue(cellKey);
                           return (
                             React.createElement('td', { key: c.id,}
-                              , React.createElement('input', { type: "number", min: "0", value: val, onChange: (e) => setStat(p.id, c.id, Number(e.target.value) || 0),} )
+                              , React.createElement('input', { type: "number", min: "0", value: val, "aria-label": isPending?c.name+" pending save":c.name+" confirmed value", title:isPending?"Pending save — not confirmed yet":"Confirmed value", style:isPending?{borderColor:"#D9AE3F"}:undefined, onChange: (e) => setStat(p.id, c.id, Number(e.target.value) || 0),} )
                             )
                           );
                         })
@@ -11078,7 +11332,7 @@ if (status !== "pending") {
                       , coachTeams.map((t) => React.createElement('button', { key: t.id, className: `chip ${activeId === t.id ? "active" : ""}`, onClick: () => setActiveCoachTeamId(t.id),}, t.name))
                     )
                   )
-                  , React.createElement(GameStatsTool, { key: activeTeamObj.id, teamId: activeTeamObj.id, teamName: activeTeamObj.name, userId: gSession.user.id,} )
+                  , React.createElement(ScopedGameStats, { key: JSON.stringify([rootAccountVisit.generation,gSession.user.id,activeTeamObj.id]), teamId: activeTeamObj.id, teamName: activeTeamObj.name, userId: gSession.user.id,} )
                 )
               );
             })()
