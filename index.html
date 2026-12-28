@@ -5504,7 +5504,7 @@ function ReportCardGenerator({ teamId, teamName }) {
       )
 
       , selectedPlayer && (
-        React.createElement(SendToPlayerCard, { teamId: teamId, player: selectedPlayer, defaultReport: reportText,} )
+        React.createElement(SendToPlayerCard, { key: JSON.stringify([teamId, selectedPlayer.id, selectedPlayer.player_code || null]), teamId: teamId, player: selectedPlayer, defaultReport: reportText,} )
       )
     )
   );
