@@ -3962,6 +3962,7 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
   const [syncing, setSyncing] = useState(false);
   const [lastSynced, setLastSynced] = useState(null);
   const [syncCode, setSyncCode] = useState(null);
+  const [codeUnknown, setCodeUnknown] = useState(false);
   const [generatingCode, setGeneratingCode] = useState(false);
 
   const alive = useRef(false), readTurn = useRef(0);
@@ -3986,8 +3987,15 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
         .select("team_id, user_id, role, player_name, total_minutes, training_streak, profiles(full_name)", { count: "exact" })
         .eq("team_id", teamId).order("total_minutes", { ascending: false });
       const own = await sb.from("team_members")
-        .select("team_id, user_id, player_name, stats_synced_at, sync_code", { count: "exact" })
+        .select("team_id, user_id, player_name, stats_synced_at", { count: "exact" })
         .eq("team_id", teamId).eq("user_id", userId);
+      // The family's own code comes only from the server, never from the team list. A problem here doesn't hide the leaderboard.
+      let mineCode = { ok: false, code: null };
+      try {
+        const c = await sb.rpc("him_my_sync_code", { _team_id: teamId });
+        const row = Array.isArray(c.data) && c.data.length === 1 ? c.data[0] : null;
+        if (!c.error && row && row.team_id === teamId && row.user_id === userId && (row.code === null || typeof row.code === "string")) mineCode = { ok: true, code: row.code };
+      } catch {}
       if (!current()) return;
       if (!await actualActor()) throw Error("Team access couldn't be verified.");
       if (!current()) return;
@@ -3996,7 +4004,7 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
           own.error || own.count !== 1 || own.data?.length !== 1 || own.data[0].user_id !== userId || own.data[0].team_id !== teamId) throw Error("Team access couldn't be verified.");
       const mine = own.data[0];
       setRows(board.data.map(({user_id,role,player_name,total_minutes,training_streak,profiles})=>({user_id,role,player_name,total_minutes,training_streak,profiles})));
-      if (!preserveName) setNameDraft(mine.player_name || ""); setLastSynced(mine.stats_synced_at); setSyncCode(mine.sync_code || null);
+      if (!preserveName) setNameDraft(mine.player_name || ""); setLastSynced(mine.stats_synced_at); setSyncCode(mineCode.code); setCodeUnknown(!mineCode.ok);
     } catch (e) { if(current()){setNameDraft("");setLoadError("Couldn't verify the leaderboard. Refresh to try again.");} }
     finally { if(current())setLoaded(true); }
   }, [teamId, userId]);
@@ -4075,6 +4083,7 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
             , React.createElement('div', { style: { marginTop: 20, paddingTop: 16, borderTop: "1px solid #2A2118" },}
               , React.createElement('label', { className: "field-label", style: { marginBottom: 8 },}, "Let Your Kid Sync From Their Own Device"       )
               , React.createElement('div', { className: "lock-note", style: { marginBottom: 10 },}, "No login needed for them — generate a code once, then they type it in on their own phone under Player → Leaderboard."                      )
+              , codeUnknown && React.createElement('div', { className: "lock-note", role: "status", style: { marginBottom: 10 },}, "We couldn't check for an existing code. A new code would replace it, so refresh first if you already use one.")
               , syncCode ? (
                 React.createElement(React.Fragment, null
                   , React.createElement('div', { className: "share-code", style: { marginBottom: 10 },}, syncCode)
