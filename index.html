@@ -3623,9 +3623,12 @@ function GroupsTab({ onSignedUp, initialView }) {
 
   useEffect(() => {
     if (!supabaseReady) { setSession(null); return; }
-    sb.auth.getSession().then(({ data }) => setSession(data.session));
-    const { data: sub } = sb.auth.onAuthStateChange((_event, s) => setSession(s));
-    return () => sub.subscription.unsubscribe();
+    // The first read only counts if no sign-in or sign-out has happened since, so a late reply can't bring back the previous person.
+    let done = false, changed = false;
+    const first = (s) => { if (!done && !changed) setSession(s); };
+    sb.auth.getSession().then(({ data }) => first(data?.session || null)).catch(() => first(null));
+    const { data: sub } = sb.auth.onAuthStateChange((_event, s) => { if (!done) { changed = true; setSession(s); } });
+    return () => { done = true; sub.subscription.unsubscribe(); };
   }, []);
 
   if (!supabaseReady) {
@@ -6159,6 +6162,8 @@ function App() {
       if(!rootAccountIsCurrent())return null;
       // A clear refusal or a different sign-in empties the list. A dropped connection returns null: not known.
       if(who?.data?.user&&who.data.user.id!==rootAccountActor)return [];
+      if(!who?.error&&!who?.data?.user)return [];
+      if([401,403].includes(who?.error?.status)||["bad_jwt","session_not_found","session_expired","refresh_token_not_found","user_not_found"].includes(who?.error?.code))return [];
       if(result?.error&&([401,403].includes(result.status)||["42501","PGRST301","PGRST302"].includes(result.error.code)))return [];
       if(who?.error||who?.data?.user?.id!==rootAccountActor)return null;
       const data=result?.data;
