@@ -2659,11 +2659,13 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
         team_id: activeTeamId, name: "Direct Message", is_dm: true, is_private: false, created_by: userId,
       }).select().single();
       if (error) throw error;
-      await sb.from("group_members").insert([
+      const added = await sb.from("group_members").insert([
         { group_id: group.id, user_id: userId, added_by: userId },
         { group_id: group.id, user_id: otherUserId, added_by: userId },
       ]);
-      await sb.from("channels").insert({ group_id: group.id, team_id: activeTeamId, name: "General", created_by: userId });
+      if (added.error) throw new Error("Couldn't start the conversation. Please try again.");
+      const opened = await sb.from("channels").insert({ group_id: group.id, team_id: activeTeamId, name: "General", created_by: userId });
+      if (opened.error) throw new Error("Couldn't start the conversation. Please try again.");
       await loadGroups();
       setActiveGroupId(group.id);
     } catch (ex) {
@@ -2674,7 +2676,8 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
   const joinGroup = async (groupId) => {
     setBusy(true);
     try {
-      await sb.from("group_members").insert({ group_id: groupId, user_id: userId, added_by: userId });
+      const { error } = await sb.from("group_members").insert({ group_id: groupId, user_id: userId, added_by: userId });
+      if (error) throw new Error("Couldn't join that group. Please try again.");
       await loadGroups();
       setActiveGroupId(groupId);
     } catch (ex) {
@@ -5425,7 +5428,7 @@ function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
               React.createElement("button",{className:"small-btn",disabled:!!activeQueue()?.checking,onClick:recheckStats},activeQueue()?.checking?"Checking…":"Check saved totals"),
               [...(activeQueue()?.cells.values()||[])].filter(c=>c.review).map(c=>React.createElement("div",{key:c.op.key,className:"lock-note"},
                 (gamePlayers.find(p=>p.id===c.op.player)?.name||"Player")+" · "+(categories.find(x=>x.id===c.op.cat)?.name||"Stat")+" — saved "+(c.review.row?.value??0)+", pending "+cellTarget(c),
-                c.flight?React.createElement("div",null,c.flight.receipt?"The interrupted batch was confirmed saved, but the current total changed. Review the current total.":c.flight.sent?((c.review.row?.value??0)===(c.flight.expected?.value??0)?"The connection dropped and your last taps don't look saved. Tap \"Apply interrupted taps & continue\", unless another coach is entering stats too.":(c.review.row?.value??0)===c.flight.value?"The connection dropped but your last taps look saved. Tap \"Keep saved total & continue\", unless another coach is entering stats too.":"The connection dropped and the saved total isn't what we expected. Another coach may have changed it. Check the total, then choose."):"This batch was not sent. The saved total changed; review before continuing."):
+                c.flight?React.createElement("div",null,c.flight.receipt?"The interrupted batch was confirmed saved, but the current total changed. Review the current total.":c.flight.sent?((c.review.row?.value??0)===(c.flight.expected?.value??0)?"The connection dropped and your last taps don't look saved. Tap \"Apply interrupted taps & continue\". If another coach also enters stats, check the scorebook first.":(c.review.row?.value??0)===c.flight.value?"The connection dropped but your last taps look saved. Tap \"Keep saved total & continue\". If another coach also enters stats, check the scorebook first.":"The connection dropped and the saved total isn't what we expected. Another coach may have changed it. Check the total, then choose."):"This batch was not sent. The saved total changed; review before continuing."):
                 React.createElement("div",null,"These later taps were not sent."),
                 React.createElement("button",{className:"small-btn",disabled:!!activeQueue()?.checking,onClick:()=>resolveStatCell(c,"adopt")},"Keep saved total & continue"),
                 c.flight&&!c.flight.receipt&&React.createElement("button",{className:"small-btn",disabled:!!activeQueue()?.checking,onClick:()=>resolveStatCell(c,"apply")},"Apply interrupted taps & continue"))),
