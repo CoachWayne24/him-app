@@ -4671,6 +4671,11 @@ function generateRotationPlan({ roster, availableIds, caps, totalMinutes, onCour
   return { plan, totals };
 }
 
+// The server refuses to remove anything with saved game history. Say why, and never act as if it was removed.
+async function removeUnlessUsed(table, id, usedMessage) {
+  const { error } = await sb.from(table).delete().eq("id", id);
+  if (error) throw new Error(error.code === "23503" ? usedMessage : "Couldn't remove that. Please try again.");
+}
 function RotationBuilder({ teamId, teamName, userId }) {
   const [roster, setRoster] = useState([]);
   const [rosterLoaded, setRosterLoaded] = useState(false);
@@ -4714,7 +4719,7 @@ function RotationBuilder({ teamId, teamName, userId }) {
   const removePlayer = async (id) => {
     setBusy(true);
     try {
-      await sb.from("team_roster").delete().eq("id", id);
+      await removeUnlessUsed("team_roster", id, "This player is in a saved game, so they stay on the roster to protect their history.");
       await loadRoster();
     } catch (ex) {
       alert(ex.message || "Could not remove player.");
@@ -5062,7 +5067,7 @@ function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
     try{
       if(!await currentCoachForEdit())return;
     setBusy(true);
-    try { await sb.from("stat_categories").delete().eq("id", id); await loadCategories(); }
+    try { await removeUnlessUsed("stat_categories", id, "This stat has saved numbers, so it stays to protect players' history."); await loadCategories(); }
     catch (ex) { alert(ex.message || "Could not remove category."); }
     finally { setBusy(false); }
     }finally{editGate.current=false;}
@@ -5181,7 +5186,7 @@ function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
     try{
       if(!await currentCoachForEdit())return;
     setBusy(true);
-    try { await sb.from("game_players").delete().eq("id", id); await loadGamePlayers(); if (selectedPlayerId === id) setSelectedPlayerId(null); }
+    try { await removeUnlessUsed("game_players", id, "This player has saved stats in this game, so they stay to protect their history."); await loadGamePlayers(); if (selectedPlayerId === id) setSelectedPlayerId(null); }
     catch (ex) { alert(ex.message || "Could not remove player."); }
     finally { setBusy(false); }
     }finally{editGate.current=false;}
