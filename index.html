@@ -2010,6 +2010,8 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
 
   const [groups, setGroups] = useState([]);
   const [groupsLoaded, setGroupsLoaded] = useState(false);
+  const [groupsFailed, setGroupsFailed] = useState(false);
+  const groupsFor = useRef(null); // the team the lists on screen belong to
   const [myGroupIds, setMyGroupIds] = useState(new Set());
   const [groupMemberCounts, setGroupMemberCounts] = useState({});
   const [groupMembersByGroup, setGroupMembersByGroup] = useState({});
@@ -2023,6 +2025,7 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
   const [groupSearch, setGroupSearch] = useState("");
 
   const [activeGroupMembers, setActiveGroupMembers] = useState([]); // [{userId, fullName}]
+  const [membersFailed, setMembersFailed] = useState(false);
   const [showManageMembers, setShowManageMembers] = useState(false);
   const [pendingAddIds, setPendingAddIds] = useState(new Set());
 
@@ -2397,13 +2400,27 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
   const loadGroups = useCallback(async () => {
     if (teamNow.current !== activeTeamId) return;
     const turn = ++groupsTurn.current;
+    if (groupsFor.current !== activeTeamId) { groupsFor.current = activeTeamId; setGroups([]); setMyGroupIds(new Set()); setGroupMemberCounts({}); setGroupMembersByGroup({}); }
+    setGroupsFailed(false);
     if (coachScheduleOnly||!activeTeamId) { setGroups([]); setGroupsLoaded(true); return; }
     setGroupsLoaded(false);
-    const { data: groupRows } = await sb.from("groups").select("*").eq("team_id", activeTeamId).order("created_at");
-    if (turn !== groupsTurn.current) return;
-    const ids = (groupRows || []).map((g) => g.id);
-    const { data: allMembers } = ids.length ? await sb.from("group_members").select("group_id, user_id, profiles(full_name)").in("group_id", ids) : { data: [] };
-    if (turn !== groupsTurn.current) return;
+    let groupRows, allMembers;
+    try {
+      const g = await sb.from("groups").select("*").eq("team_id", activeTeamId).order("created_at");
+      if (turn !== groupsTurn.current) return;
+      if (g.error || !Array.isArray(g.data)) throw g.error || new Error("groups");
+      groupRows = g.data;
+      const ids = groupRows.map((x) => x.id);
+      // A membership points at two people: the member and whoever added them. Name the member's link, or the server refuses the read.
+      const m = ids.length ? await sb.from("group_members").select("group_id, user_id, profiles!user_id(full_name)").in("group_id", ids) : { data: [] };
+      if (turn !== groupsTurn.current) return;
+      if (m.error || !Array.isArray(m.data)) throw m.error || new Error("members");
+      allMembers = m.data;
+    } catch (ex) {
+      // Say so instead of showing empty groups, and keep this team's last confirmed list.
+      if (turn === groupsTurn.current) { setGroupsFailed(true); setGroupsLoaded(true); }
+      return;
+    }
     setGroups(groupRows || []);
     setMyGroupIds(new Set((allMembers || []).filter((m) => m.user_id === userId).map((m) => m.group_id)));
     const counts = {};
@@ -2424,10 +2441,13 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
   const loadActiveGroupMembers = useCallback(async () => {
     if (groupNow.current !== activeGroupId) return;
     const turn = ++membersTurn.current;
-    setActiveGroupMembers([]);
+    setActiveGroupMembers([]); setMembersFailed(false);
     if (!activeGroupId) return;
-    const { data } = await sb.from("group_members").select("user_id, profiles(full_name)").eq("group_id", activeGroupId);
+    let r;
+    try { r = await sb.from("group_members").select("user_id, profiles!user_id(full_name)").eq("group_id", activeGroupId); } catch (ex) { r = { error: ex }; }
     if (turn !== membersTurn.current) return;
+    if (r.error || !Array.isArray(r.data)) { setMembersFailed(true); return; }
+    const data = r.data;
     setActiveGroupMembers((data || []).map((r) => ({ userId: r.user_id, fullName: _optionalChain([r, 'access', _15 => _15.profiles, 'optionalAccess', _16 => _16.full_name]) || "Teammate" })));
   }, [activeGroupId]);
 
@@ -3335,6 +3355,7 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
       , activeTeamId && (
         React.createElement('div', { className: "card",}
           , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Direct Messages" , unseenDmCount > 0 ? ` (${unseenDmCount})` : "")
+          , groupsFailed && React.createElement('div', { className: "empty-state", role: "status",}, "Couldn't load your conversations. ", React.createElement('button', { className: "small-btn", onClick: loadGroups,}, "Try again"))
           , React.createElement('div', { className: "group-list",}
             , dmGroups.map((g) => {
               const isUnseen = dmLastMsgAt[g.id] && (!dmLastViewedAt[g.id] || new Date(dmLastMsgAt[g.id]) > new Date(dmLastViewedAt[g.id]));
@@ -3352,7 +3373,7 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
               , React.createElement('div', { className: "field-label", style: { marginBottom: 8, fontSize: 11 },}, "Start a Conversation"  )
               , React.createElement('div', { className: "chip-row",}
                 , roster.filter((r) => r.userId !== userId).map((r) => (
-                  React.createElement('button', { key: r.userId, className: "chip", disabled: busy, onClick: () => startDM(r.userId),}, r.fullName)
+                  React.createElement('button', { key: r.userId, className: "chip", disabled: busy || !groupsLoaded || groupsFailed, onClick: () => startDM(r.userId),}, r.fullName)
                 ))
               )
             )
@@ -3366,6 +3387,7 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
           , React.createElement('div', { className: "field-label", style: { marginBottom: 10 },}, "Groups in "  , _optionalChain([activeTeam, 'optionalAccess', _42 => _42.team, 'access', _43 => _43.name]))
 
           , React.createElement('input', { className: "text-input", style: { marginBottom: 12 }, value: groupSearch, onChange: (e) => setGroupSearch(e.target.value), placeholder: "Search groups…" ,} )
+          , groupsFailed && React.createElement('div', { className: "empty-state", role: "status",}, "Couldn't load your groups. ", React.createElement('button', { className: "small-btn", onClick: loadGroups,}, "Try again"))
 
           , React.createElement('div', { className: "group-list",}
             , namedGroups.map((g) => (
@@ -3472,7 +3494,9 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
 
           , showManageMembers && (
             React.createElement('div', { className: "new-group-form", style: { marginBottom: 14 },}
-              , addableRoster.length === 0 ? (
+              , membersFailed ? (
+                React.createElement('div', { className: "empty-state", role: "status",}, "Couldn't load who's in this group. ", React.createElement('button', { className: "small-btn", onClick: loadActiveGroupMembers,}, "Try again"))
+              ) : addableRoster.length === 0 ? (
                 React.createElement('div', { className: "empty-state",}, "Everyone on the team roster is already in this group."         )
               ) : (
                 React.createElement('div', { className: "roster-list",}
@@ -3485,7 +3509,7 @@ function GroupsHub({ session, onSignOut, initialView, coachScheduleTeamId }) {
                   ))
                 )
               )
-              , addableRoster.length > 0 && (
+              , !membersFailed && addableRoster.length > 0 && (
                 React.createElement('button', { className: "generate-btn", style: { width: "auto", marginTop: 10 }, disabled: busy || pendingAddIds.size === 0, onClick: addSelectedMembers,}
                   , busy ? "Adding…" : `Add ${pendingAddIds.size || ""} to Group`
                 )
