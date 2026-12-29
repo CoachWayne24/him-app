@@ -4671,10 +4671,18 @@ function generateRotationPlan({ roster, availableIds, caps, totalMinutes, onCour
   return { plan, totals };
 }
 
-// The server refuses to remove anything with saved game history. Say why, and never act as if it was removed.
+// Removes one row and returns null only when it's confirmed gone, or a plain message to show instead.
+// It never sends a second removal: when the reply is unclear, it looks the row up.
 async function removeUnlessUsed(table, id, usedMessage) {
-  const { error } = await sb.from(table).delete().eq("id", id);
-  if (error) throw new Error(error.code === "23503" ? usedMessage : "Couldn't remove that. Please try again.");
+  const again = "We couldn't confirm that was removed. Check the list before trying again.";
+  let r;
+  try { r = await sb.from(table).delete().eq("id", id).select("id"); } catch (ex) { r = { error: ex }; }
+  if (!r.error && Array.isArray(r.data) && r.data.some((x) => x.id === id)) return null;
+  if (r.error && r.error.code === "23503" && String(r.error.message).includes("HIM_HISTORY")) return usedMessage;
+  let now;
+  try { now = await sb.from(table).select("id").eq("id", id); } catch (ex) { return again; }
+  if (now.error || !Array.isArray(now.data)) return again;
+  return now.data.length ? "That wasn't removed. Please try again." : null;
 }
 function RotationBuilder({ teamId, teamName, userId }) {
   const [roster, setRoster] = useState([]);
@@ -4719,8 +4727,9 @@ function RotationBuilder({ teamId, teamName, userId }) {
   const removePlayer = async (id) => {
     setBusy(true);
     try {
-      await removeUnlessUsed("team_roster", id, "This player is in a saved game, so they stay on the roster to protect their history.");
+      const problem = await removeUnlessUsed("team_roster", id, "This player is in a saved game, so they stay on the roster to protect their history.");
       await loadRoster();
+      if (problem) alert(problem);
     } catch (ex) {
       alert(ex.message || "Could not remove player.");
     } finally { setBusy(false); }
@@ -5067,7 +5076,7 @@ function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
     try{
       if(!await currentCoachForEdit())return;
     setBusy(true);
-    try { await removeUnlessUsed("stat_categories", id, "This stat has saved numbers, so it stays to protect players' history."); await loadCategories(); }
+    try { const problem = await removeUnlessUsed("stat_categories", id, "This stat has saved numbers, so it stays to protect players' history."); await loadCategories(); if (problem) alert(problem); }
     catch (ex) { alert(ex.message || "Could not remove category."); }
     finally { setBusy(false); }
     }finally{editGate.current=false;}
@@ -5186,7 +5195,7 @@ function GameStatsTool({ teamId, teamName, userId, authority, lease, refuse }) {
     try{
       if(!await currentCoachForEdit())return;
     setBusy(true);
-    try { await removeUnlessUsed("game_players", id, "This player has saved stats in this game, so they stay to protect their history."); await loadGamePlayers(); if (selectedPlayerId === id) setSelectedPlayerId(null); }
+    try { const problem = await removeUnlessUsed("game_players", id, "This player has saved stats in this game, so they stay to protect their history."); await loadGamePlayers(); if (problem) alert(problem); else if (selectedPlayerId === id) setSelectedPlayerId(null); }
     catch (ex) { alert(ex.message || "Could not remove player."); }
     finally { setBusy(false); }
     }finally{editGate.current=false;}
