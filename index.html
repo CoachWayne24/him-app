@@ -1614,6 +1614,7 @@ function PasswordResetGate({ children }) {
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const [othersOut, setOthersOut] = useState(true); // did the server confirm other devices were logged out?
+  const [stillHere, setStillHere] = useState(true); // is that person still the one logged in on this device?
   const unclear = useRef(null); // the password from a save whose reply was lost
   const saving = useRef(false);
   const clearLink = () => { try { if (window.location.hash) window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch (_) {} };
@@ -1622,7 +1623,7 @@ function PasswordResetGate({ children }) {
   useEffect(() => {
     if (!sb) return;
     let gone = false, timer = null;
-    const start = () => { clearTimeout(timer); unclear.current = null; setPw(""); setPw2(""); setErr(""); setStep("form"); };
+    const start = () => { clearTimeout(timer); ownRef.current = null; unclear.current = null; setPw(""); setPw2(""); setErr(""); setStep("form"); };
     resetWatch.tell = (what) => { if (gone) return; if (what === "start") start(); else if (!saving.current) finish("closed"); };
     if (step === "failed") clearLink();
     // A reset already under way stays open, whatever a later link says.
@@ -1647,9 +1648,40 @@ function PasswordResetGate({ children }) {
     window.addEventListener("storage", other);
     return () => { gone = true; clearTimeout(timer); resetWatch.tell = null; window.removeEventListener("storage", other); };
   }, []);
+  // Every change goes through a second, private connection that holds only the reset's own login. It isn't saved or shared with
+  // other tabs, so a different login appearing on this device can't redirect a change to someone else's account.
+  const ownRef = useRef(null); // { user, client }
+  const ownLogin = async (owner) => {
+    if (ownRef.current && ownRef.current.user === owner) return ownRef.current.client;
+    const { data, error } = await sb.auth.getSession();
+    if (error) throw error;
+    const now = data && data.session;
+    if (!now || now.user.id !== owner) return null;
+    const client = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: RESET_KEY + "_" + Math.random().toString(36).slice(2) } });
+    const set = await client.auth.setSession({ access_token: now.access_token, refresh_token: now.refresh_token });
+    if (set.error) throw set.error;
+    if (!set.data || !set.data.user || set.data.user.id !== owner) return null; // the server's own answer, not the saved copy
+    ownRef.current = { user: owner, client };
+    return client;
+  };
   // Reports success only when the server says so; a refusal comes back as an error rather than a throw.
-  const logOut = async (scope) => { try { const { error } = await sb.auth.signOut({ scope }); return !error; } catch (_) { return false; } };
-  const logOutHere = async () => { await logOut("local"); try { return (await sessionUser()) === null; } catch (_) { return false; } };
+  const logOutOthers = async () => { try { const own = ownRef.current; if (!own) return false; const { error } = await own.client.auth.signOut({ scope: "others" }); return !error; } catch (_) { return false; } };
+  // Takes only the reset's login off this device. The look and the removal happen in one step, so a newer login is never the one removed.
+  const logOutHere = async (owner) => {
+    let client = null;
+    try { client = await ownLogin(owner); } catch (_) {}
+    const key = sb.auth.storageKey;
+    try {
+      const saved = key && JSON.parse(localStorage.getItem(key) || "null");
+      if (saved && saved.user && saved.user.id === owner) localStorage.removeItem(key);
+    } catch (_) {}
+    if (client) { try { await client.auth.signOut({ scope: "local" }); } catch (_) {} } // end it on the server too, if it can be reached
+    ownRef.current = null;
+    try {
+      if ((await sessionUser()) === owner) await sb.auth.signOut({ scope: "local" }); // a login held only in memory
+      return (await sessionUser()) !== owner;
+    } catch (_) { return false; }
+  };
   const save = async (e) => {
     e.preventDefault(); setErr("");
     if (saving.current) return;
@@ -1658,32 +1690,39 @@ function PasswordResetGate({ children }) {
     const owner = resetWatch.user;
     setBusy(true); saving.current = true;
     try {
-      let now;
-      try { now = await sessionUser(); } catch (_) { setErr("We couldn't check your login, so nothing was changed. Try again."); return; }
-      // Never change a password for anyone but the person this link was for.
-      if (!owner || now !== owner || resetWatch.user !== owner) { finish("failed"); return; }
+      let own = null, stop = null;
+      try { own = owner && await ownLogin(owner); } catch (ex) { stop = ex; }
+      if (stop && (stop.name === "AuthSessionMissingError" || stop.status === 401 || stop.status === 403)) {
+        if (await logOutHere(owner)) finish("failed"); else setErr("This reset has expired. Tap Cancel and ask for a new link.");
+        return;
+      }
+      if (stop) { setErr("We couldn't check your login, so nothing was changed. Try again."); return; }
+      if (!own || resetWatch.user !== owner) { finish("closed"); return; } // someone else is logged in now
       let data = null, error = null;
-      try { ({ data, error } = await sb.auth.updateUser({ password: pw })); } catch (ex) { error = ex; }
+      try { ({ data, error } = await own.auth.updateUser({ password: pw })); } catch (ex) { error = ex; }
       const code = error && error.code;
       if ((!error && data && data.user && data.user.id === owner) || (code === "same_password" && unclear.current === pw)) {
-        setOthersOut(await logOut("others"));
+        const others = await logOutOthers();
+        // If a different person logged in on this device meanwhile, don't tell them they're the one logged in.
+        let here = null; try { here = await sessionUser(); } catch (_) {}
+        setStillHere(here === owner); setOthersOut(others);
         finish("done");
       } else if (!error) { unclear.current = pw; setErr("We couldn't confirm that saved. Try again with the same password."); }
       else if (code === "same_password") setErr("That's already your password. Choose a different one, or cancel and log in with it.");
       else if (code === "weak_password") setErr("That password is too easy to guess. Try a longer one.");
       else if (error.name === "AuthSessionMissingError" || error.status === 401 || error.status === 403) {
-        if (await logOutHere()) finish("failed"); else setErr("This reset has expired. Check your connection, then tap Cancel and ask for a new link.");
+        if (await logOutHere(owner)) finish("failed"); else setErr("This reset has expired. Check your connection, then tap Cancel and ask for a new link.");
       } else if (!error.status || error.status >= 500) { unclear.current = pw; setErr("We couldn't confirm that saved. Check your connection and try again with the same password."); }
       else setErr("That wasn't saved. Please try again.");
     } finally { saving.current = false; setBusy(false); }
   };
   const cancel = async () => {
     setBusy(true); setErr(""); saving.current = true;
-    const out = await logOutHere();
+    const out = await logOutHere(resetWatch.user);
     saving.current = false; setBusy(false);
     if (out) finish("off"); else setErr("We couldn't cancel. Check your connection and try again.");
   };
-  const retryOthers = async () => { setBusy(true); setOthersOut(await logOut("others")); setBusy(false); };
+  const retryOthers = async () => { setBusy(true); setOthersOut(await logOutOthers()); setBusy(false); };
   if (step === "off") return children;
   // The app's stylesheet loads with the app, which stays closed here, so this screen carries its own copy of the log in look.
   const h = React.createElement, title = "'Anton', 'Arial Narrow', sans-serif", body = "'Inter', -apple-system, sans-serif";
@@ -1703,7 +1742,7 @@ function PasswordResetGate({ children }) {
         err && h('div', { style: { ...note, color: "#E0776A" }, role: "alert" }, err),
         h('button', { style: button(true), type: "submit", disabled: busy }, busy ? "Please wait…" : "Save New Password")),
       step === "form" && h('button', { style: button(false), type: "button", disabled: busy, onClick: cancel }, "Cancel"),
-      step === "done" && h('div', { style: note, role: "status" }, "You're logged in here. If you open HIM. from your Home Screen, log in there with the new password."),
+      step === "done" && h('div', { style: note, role: "status" }, (stillHere ? "You're logged in here. " : "Log in with the new password. ") + "If you open HIM. from your Home Screen, log in there with the new password."),
       step === "done" && !othersOut && h('div', { style: { ...note, color: "#E0776A" }, role: "alert" }, "Your password is changed, but we couldn't confirm that your other devices were logged out."),
       step === "done" && !othersOut && h('button', { style: button(false), type: "button", disabled: busy, onClick: retryOthers }, "Log Out Other Devices"),
       step === "failed" && h('div', { style: note, role: "status" }, "That email link has expired, was already used, or couldn't be checked. Try logging in. If you need a new link, tap Forgot password on the log in screen."),
