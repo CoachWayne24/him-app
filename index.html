@@ -132,7 +132,23 @@ const { useState, useRef, useEffect, useCallback } = React;
 const SUPABASE_URL = "https://oqglqyqshlavcdhyxaba.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_9BJbOqlr7dk7VrvCpfjEoA_GoHSAlWT";
 const supabaseReady = SUPABASE_URL.startsWith("http") && SUPABASE_ANON_KEY.length > 20;
+/* Password reset. An emailed link signs the person in before they've chosen a new password, so the app stays closed
+   until they finish or cancel. The link's contents are never shown or logged. */
+const RESET_KEY = "him_password_reset"; // survives a reload in the middle of a reset
+const emailLink = (() => {
+  const q = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+  if (q.get("error") || q.get("error_code")) return "failed";
+  return q.get("type") === "recovery" && q.get("access_token") ? "reset" : null;
+})();
+const resetFlag = (v) => { try { if (v === undefined) return localStorage.getItem(RESET_KEY); if (v) localStorage.setItem(RESET_KEY, v); else localStorage.removeItem(RESET_KEY); } catch (_) {} return null; };
+const resetWatch = { ready: false, tell: null };
 const sb = supabaseReady ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+// Listen before anything else runs, so the link's own event can't be missed. Only the server-checked event opens the new-password form.
+if (sb) sb.auth.onAuthStateChange((event, session) => {
+  if (event !== "PASSWORD_RECOVERY" || !session) return;
+  resetFlag(session.user.id); resetWatch.ready = true;
+  if (resetWatch.tell) resetWatch.tell();
+});
 
 function genInviteCode() {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I to avoid confusion
@@ -1510,7 +1526,7 @@ const RANK_THEME = {
 =========================================================== */
 
 function AuthBox({ onAuthed, onSignedUp }) {
-  const [mode, setMode] = useState("login"); // login | signup
+  const [mode, setMode] = useState("login"); // login | signup | forgot
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -1522,7 +1538,10 @@ function AuthBox({ onAuthed, onSignedUp }) {
     e.preventDefault();
     setErr(""); setMsg(""); setBusy(true);
     try {
-      if (mode === "signup") {
+      if (mode === "forgot") {
+        await requestPasswordReset(email);
+        setMsg(RESET_SENT);
+      } else if (mode === "signup") {
         if (!fullName.trim()) throw new Error("Enter your name.");
         if (password.length < 8) throw new Error("Password must be at least 8 characters.");
         const { data, error } = await sb.auth.signUp({
@@ -1548,7 +1567,7 @@ function AuthBox({ onAuthed, onSignedUp }) {
 
   return (
     React.createElement('div', { className: "card",}
-      , React.createElement('div', { className: "field-label", style: { marginBottom: 14 },}, mode === "login" ? "Log In" : "Create Account")
+      , React.createElement('div', { className: "field-label", style: { marginBottom: 14 },}, mode === "login" ? "Log In" : mode === "forgot" ? "Reset Password" : "Create Account")
       , React.createElement('form', { onSubmit: submit,}
         , mode === "signup" && (
           React.createElement('div', { className: "field",}
@@ -1560,19 +1579,106 @@ function AuthBox({ onAuthed, onSignedUp }) {
           , React.createElement('label', { className: "field-label",}, "Email")
           , React.createElement('input', { className: "text-input", type: "email", required: true, value: email, onChange: (e) => setEmail(e.target.value), placeholder: "you@email.com",} )
         )
-        , React.createElement('div', { className: "field",}
+        , mode !== "forgot" && React.createElement('div', { className: "field",}
           , React.createElement('label', { className: "field-label",}, "Password")
           , React.createElement('input', { className: "text-input", type: "password", required: true, minLength: 8, value: password, onChange: (e) => setPassword(e.target.value), placeholder: "At least 8 characters"   ,} )
         )
         , err && React.createElement('div', { className: "error-text",}, err)
         , msg && React.createElement('div', { className: "lock-note",}, msg)
-        , React.createElement('button', { className: "generate-btn", type: "submit", disabled: busy,}, busy ? "Please wait…" : mode === "login" ? "Log In" : "Create Account")
+        , React.createElement('button', { className: "generate-btn", type: "submit", disabled: busy,}, busy ? "Please wait…" : mode === "login" ? "Log In" : mode === "forgot" ? "Email Me a Reset Link" : "Create Account")
       )
-      , React.createElement('button', { className: "generate-btn secondary" , onClick: () => { setErr(""); setMsg(""); setMode(mode === "login" ? "signup" : "login"); },}
-        , mode === "login" ? "New here? Create an account" : "Already have an account? Log in"
+      , mode === "login" && React.createElement('button', { className: "generate-btn secondary", disabled: busy, onClick: () => { setErr(""); setMsg(""); setPassword(""); setMode("forgot"); },}, "Forgot password?")
+      , React.createElement('button', { className: "generate-btn secondary" , disabled: busy, onClick: () => { setErr(""); setMsg(""); setMode(mode === "login" ? "signup" : "login"); },}
+        , mode === "login" ? "New here? Create an account" : mode === "forgot" ? "Back to Log In" : "Already have an account? Log in"
       )
     )
   );
+}
+
+// The same words whether or not the email has an account, so this can't be used to find out who uses the app.
+const RESET_SENT = "If that email has an account, you'll get a reset link. It can take a few minutes, so check spam too. Only the newest link works. If nothing arrives, try again later or tell your coach.";
+async function requestPasswordReset(email) {
+  let error = null;
+  try { ({ error } = await sb.auth.resetPasswordForEmail(email.trim(), { redirectTo: window.location.origin + window.location.pathname })); } catch (ex) { error = ex; }
+  if (error && (!error.status || error.status >= 502)) throw new Error("We couldn't reach the server. Check your connection and try again.");
+}
+function PasswordResetGate({ children }) {
+  // off | checking | form | done | failed
+  const [step, setStep] = useState(() => !sb ? "off" : emailLink === "failed" ? "failed" : resetWatch.ready ? "form" : emailLink === "reset" || resetFlag() ? "checking" : "off");
+  const [pw, setPw] = useState("");
+  const [pw2, setPw2] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const unclear = useRef(null); // the password from a save whose reply was lost
+  const clearLink = () => { try { if (window.location.hash) window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch (_) {} };
+  useEffect(() => {
+    if (!sb) return;
+    let gone = false, timer = null;
+    resetWatch.tell = () => { if (!gone) { clearTimeout(timer); setErr(""); setStep("form"); } };
+    if (step === "failed") clearLink();
+    if (step === "checking") {
+      sb.auth.getSession().then(({ data }) => {
+        if (gone || resetWatch.ready) return;
+        const s = data && data.session;
+        // Reloaded partway through: the same person still has to choose a password or cancel.
+        if (!emailLink) { if (s && s.user.id === resetFlag()) setStep("form"); else { resetFlag(null); setStep("off"); } return; }
+        timer = setTimeout(() => { if (!gone && !resetWatch.ready) { clearLink(); setStep("failed"); } }, 1500);
+      }).catch(() => { if (!gone) { clearLink(); setStep("failed"); } });
+    }
+    // Finished or cancelled in another tab.
+    const other = (e) => { if (e.key === RESET_KEY && !e.newValue) { resetWatch.ready = false; setStep((v) => v === "form" || v === "checking" ? "off" : v); } };
+    window.addEventListener("storage", other);
+    return () => { gone = true; clearTimeout(timer); resetWatch.tell = null; window.removeEventListener("storage", other); };
+  }, []);
+  const finish = (next) => { resetFlag(null); resetWatch.ready = false; unclear.current = null; setPw(""); setPw2(""); setErr(""); setStep(next); };
+  const save = async (e) => {
+    e.preventDefault(); setErr("");
+    if (pw.length < 8) { setErr("Password must be at least 8 characters."); return; }
+    if (pw !== pw2) { setErr("Those passwords don't match."); return; }
+    setBusy(true);
+    let error = null;
+    try { ({ error } = await sb.auth.updateUser({ password: pw })); } catch (ex) { error = ex; }
+    const code = error && error.code;
+    if (!error || (code === "same_password" && unclear.current === pw)) {
+      try { await sb.auth.signOut({ scope: "others" }); } catch (_) {}
+      finish("done");
+    } else if (code === "same_password") setErr("That's already your password. Choose a different one, or cancel and log in with it.");
+    else if (code === "weak_password") setErr("That password is too easy to guess. Try a longer one.");
+    else if (error.name === "AuthSessionMissingError" || error.status === 401 || error.status === 403) {
+      try { await sb.auth.signOut({ scope: "local" }); } catch (_) {}
+      finish("failed");
+    } else if (!error.status || error.status >= 500) { unclear.current = pw; setErr("We couldn't confirm that saved. Check your connection and try again with the same password."); }
+    else setErr("That wasn't saved. Please try again.");
+    setBusy(false);
+  };
+  const cancel = async () => {
+    setBusy(true); setErr("");
+    let still = true;
+    try { await sb.auth.signOut({ scope: "local" }); still = !!(await sb.auth.getSession()).data.session; } catch (_) {}
+    setBusy(false);
+    if (still) setErr("We couldn't cancel. Check your connection and try again."); else finish("off");
+  };
+  if (step === "off") return children;
+  // The app's stylesheet loads with the app, which stays closed here, so this screen carries its own copy of the log in look.
+  const h = React.createElement, title = "'Anton', 'Arial Narrow', sans-serif", body = "'Inter', -apple-system, sans-serif";
+  const small = { fontFamily: "'Space Mono', monospace", fontSize: 11, fontWeight: 700, letterSpacing: "0.12em", textTransform: "uppercase", color: "#A7ABB3", display: "block" };
+  const button = (main) => ({ width: "100%", minHeight: 54, marginTop: 10, borderRadius: 16, fontFamily: title, fontSize: 16, letterSpacing: "0.03em", textTransform: "uppercase", cursor: "pointer", opacity: busy ? 0.6 : 1,
+    border: main ? "none" : "1px solid rgba(217,174,63,0.35)", background: main ? "linear-gradient(120deg, #F3DC9B, #C9CDD6 55%, #8E969E)" : "#0E0D0B", color: main ? "#14110A" : "#F1EDE4" });
+  const note = { fontFamily: body, fontSize: 15, lineHeight: 1.5, color: "#F1EDE4", marginBottom: 12 };
+  const field = (label, value, set) => h('label', { style: { ...small, marginBottom: 14 } }, label,
+    h('input', { type: "password", autoComplete: "new-password", required: true, value, onChange: (e) => set(e.target.value),
+      style: { display: "block", width: "100%", boxSizing: "border-box", marginTop: 8, padding: "12px 14px", minHeight: 44, borderRadius: 14, border: "1px solid rgba(217,174,63,0.25)", background: "#0E0D0B", color: "#F1EDE4", fontFamily: body, fontSize: 16 } }));
+  return h('div', { style: { maxWidth: 480, margin: "0 auto", boxSizing: "border-box", padding: "calc(env(safe-area-inset-top, 0px) + 40px) 20px 32px" } },
+    h('div', { style: { background: "#1A1813", border: "1px solid rgba(217,174,63,0.25)", borderRadius: 12, padding: 22 } },
+      h('h1', { style: { fontFamily: title, fontWeight: 400, fontSize: 24, lineHeight: 1.2, textTransform: "uppercase", color: "#D9AE3F", margin: "0 0 18px" } }, step === "done" ? "Password Changed" : step === "failed" ? "Link Didn't Work" : "Choose a New Password"),
+      step === "checking" && h('div', { style: note, role: "status" }, "Checking your link…"),
+      step === "form" && h('form', { onSubmit: save }, field("New password", pw, setPw), field("Type it again", pw2, setPw2),
+        err && h('div', { style: { ...note, color: "#E0776A" }, role: "alert" }, err),
+        h('button', { style: button(true), type: "submit", disabled: busy }, busy ? "Please wait…" : "Save New Password")),
+      step === "form" && h('button', { style: button(false), type: "button", disabled: busy, onClick: cancel }, "Cancel"),
+      step === "done" && h('div', { style: note, role: "status" }, "You're logged in here. If you open HIM. from your Home Screen, log in there with the new password."),
+      step === "failed" && h('div', { style: note, role: "status" }, "That email link has expired, was already used, or couldn't be checked. Try logging in. If you need a new link, tap Forgot password on the log in screen."),
+      (step === "done" || step === "failed") && h('button', { style: button(true), type: "button", onClick: () => setStep("off") }, "Continue to HIM.")));
 }
 
 function mixHex(hex1, hex2, t) {
@@ -12645,7 +12751,7 @@ class HimErrorBoundary extends React.Component {
 }
 
 const root = ReactDOM.createRoot(document.getElementById("root"));
-root.render(React.createElement(HimErrorBoundary, null, React.createElement(App, null )));
+root.render(React.createElement(HimErrorBoundary, null, React.createElement(PasswordResetGate, null, React.createElement(App, null ))));
 </script>
 </body>
 </html>
