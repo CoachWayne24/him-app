@@ -43,7 +43,7 @@
 
 <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin="anonymous"></script>
 <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin="anonymous"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0/dist/umd/supabase.js" crossorigin="anonymous"></script>
 
 <script>
 // Free, zero-backend storage shim for HIM. — matches the same API the app already uses.
@@ -1614,7 +1614,7 @@ async function requestPasswordReset(email) {
   if (error && (!error.status || error.status >= 502)) throw new Error("We couldn't reach the server. Check your connection and try again.");
 }
 function PasswordResetGate({ children }) {
-  // off | checking | form | done | failed | closed. Only a confirmed save, a confirmed log out, or the loss of the reset's own login ends the hold.
+  // off | checking | form | done | failed | closed | ended. Only a confirmed save, a confirmed log out, or the loss of the reset's own login ends the hold.
   const [step, setStep] = useState(() => !sb ? "off" : resetWatch.user ? "form" : emailLink === "reset" || resetFlag() ? "checking" : emailLink === "failed" ? "failed" : "off");
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
@@ -1636,16 +1636,25 @@ function PasswordResetGate({ children }) {
   useEffect(() => {
     if (!sb) return;
     let gone = false, timer = null;
-    const start = () => { clearTimeout(timer); ownRef.current = null; unclear.current = null; setPw(""); setPw2(""); setErr(""); setStep("form"); };
+    // A login without its own id can't be told apart from another, so no password can be changed with it: log it out instead.
+    const refuseUnknown = () => {
+      const owner = resetWatch.user;
+      if (!owner || !owner.endsWith("|")) return false;
+      setStep("checking");
+      logOutHere(owner).then(({ here }) => { if (gone) return; if (here) { clearLink(); finish("failed", owner); } else setErr("We couldn't check this link. Close HIM. and open the link again."); });
+      return true;
+    };
+    const start = () => { clearTimeout(timer); ownRef.current = null; unclear.current = null; setPw(""); setPw2(""); setErr(""); if (!refuseUnknown()) setStep("form"); };
     resetWatch.tell = (what) => { if (gone) return; if (what === "start") start(); else if (!saving.current) finish("closed"); };
     if (step === "failed") clearLink();
+    if (step === "form") refuseUnknown();
     // A reset already under way stays open, whatever a later link says.
     const resume = async (otherwise) => {
       let held = resetFlag(), now = null;
       try { now = await sessionUser(); } catch (_) { if (held) { if (!gone) setErr("We couldn't check your login. Check your connection, then reopen HIM."); return; } }
       if (gone || resetWatch.user) return;
       clearLink();
-      if (held && now === held) { resetWatch.user = held; setStep("form"); if (emailLink) setErr("That link didn't work, but the reset you already started is still open."); }
+      if (held && now === held) { resetWatch.user = held; if (refuseUnknown()) return; setStep("form"); if (emailLink) setErr("That link didn't work, but the reset you already started is still open."); }
       else { resetFlag(null); setStep(otherwise); }
     };
     if (step === "checking") {
@@ -1680,20 +1689,21 @@ function PasswordResetGate({ children }) {
   // Reports success only when the server says so; a refusal comes back as an error rather than a throw.
   const logOutOthers = async () => { try { const own = ownRef.current; if (!own) return false; const { error } = await own.client.auth.signOut({ scope: "others" }); return !error; } catch (_) { return false; } };
   // Takes only the reset's login off this device. The look and the removal happen in one step, so a newer login is never the one removed.
+  // here: off this device. server: the server confirmed that login is over.
   const logOutHere = async (owner) => {
-    let client = null;
+    let client = null, server = false;
     try { client = await ownLogin(owner); } catch (_) {}
     const key = sb.auth.storageKey;
     try {
       const saved = key && JSON.parse(localStorage.getItem(key) || "null");
       if (saved && saved.user && loginKey(saved) === owner) localStorage.removeItem(key);
     } catch (_) {}
-    if (client) { try { await client.auth.signOut({ scope: "local" }); } catch (_) {} } // end it on the server too, if it can be reached
+    if (client) { try { server = !(await client.auth.signOut({ scope: "local" })).error; } catch (_) {} } // end it on the server too, if it can be reached
     ownRef.current = null;
     try {
       if ((await sessionUser()) === owner) await sb.auth.signOut({ scope: "local" }); // a login held only in memory
-      return (await sessionUser()) !== owner;
-    } catch (_) { return false; }
+      return { here: (await sessionUser()) !== owner, server };
+    } catch (_) { return { here: false, server }; }
   };
   const save = async (e) => {
     e.preventDefault(); setErr("");
@@ -1706,7 +1716,7 @@ function PasswordResetGate({ children }) {
       let own = null, stop = null;
       try { own = owner && await ownLogin(owner); } catch (ex) { stop = ex; }
       if (stop && (stop.name === "AuthSessionMissingError" || stop.status === 401 || stop.status === 403)) {
-        if (await logOutHere(owner)) finish("failed", owner); else setErr("This reset has expired. Tap Cancel and ask for a new link.");
+        if ((await logOutHere(owner)).here) finish("failed", owner); else setErr("This reset has expired. Tap Cancel and ask for a new link.");
         return;
       }
       if (stop) { setErr("We couldn't check your login, so nothing was changed. Try again."); return; }
@@ -1725,7 +1735,7 @@ function PasswordResetGate({ children }) {
       else if (code === "same_password") setErr("That's already your password. Choose a different one, or cancel and log in with it.");
       else if (code === "weak_password") setErr("That password is too easy to guess. Try a longer one.");
       else if (error.name === "AuthSessionMissingError" || error.status === 401 || error.status === 403) {
-        if (await logOutHere(owner)) finish("failed", owner); else setErr("This reset has expired. Check your connection, then tap Cancel and ask for a new link.");
+        if ((await logOutHere(owner)).here) finish("failed", owner); else setErr("This reset has expired. Check your connection, then tap Cancel and ask for a new link.");
       } else if (!error.status || error.status >= 500) { unclear.current = pw; setErr("We couldn't confirm that saved. Check your connection and try again with the same password."); }
       else setErr("That wasn't saved. Please try again.");
     } finally { saving.current = false; setBusy(false); }
@@ -1735,7 +1745,7 @@ function PasswordResetGate({ children }) {
     const owner = resetWatch.user;
     const out = await logOutHere(owner);
     saving.current = false; setBusy(false);
-    if (out) finish("off", owner); else setErr("We couldn't cancel. Check your connection and try again.");
+    if (out.here) finish(out.server ? "off" : "ended", owner); else setErr("We couldn't cancel. Check your connection and try again.");
   };
   const retryOthers = async () => { setBusy(true); setOthersOut(await logOutOthers()); setBusy(false); };
   if (step === "off") return children;
@@ -1750,7 +1760,7 @@ function PasswordResetGate({ children }) {
       style: { display: "block", width: "100%", boxSizing: "border-box", marginTop: 8, padding: "12px 14px", minHeight: 44, borderRadius: 14, border: "1px solid rgba(217,174,63,0.6)", background: "#0E0D0B", color: "#F1EDE4", fontFamily: body, fontSize: 16 } }));
   return h('div', { style: { maxWidth: 480, margin: "0 auto", boxSizing: "border-box", padding: "calc(env(safe-area-inset-top, 0px) + 40px) 20px 32px" } },
     h('div', { style: { background: "#1A1813", border: "1px solid rgba(217,174,63,0.25)", borderRadius: 12, padding: 22 } },
-      h('h1', { style: { fontFamily: title, fontWeight: 400, fontSize: 24, lineHeight: 1.2, textTransform: "uppercase", color: "#D9AE3F", margin: "0 0 18px" } }, step === "done" ? "Password Changed" : step === "failed" ? "Link Didn't Work" : step === "closed" ? "Reset Closed" : "Choose a New Password"),
+      h('h1', { style: { fontFamily: title, fontWeight: 400, fontSize: 24, lineHeight: 1.2, textTransform: "uppercase", color: "#D9AE3F", margin: "0 0 18px" } }, step === "done" ? "Password Changed" : step === "failed" ? "Link Didn't Work" : step === "closed" ? "Reset Closed" : step === "ended" ? "Logged Out Here" : "Choose a New Password"),
       step === "checking" && h('div', { style: note, role: "status" }, "Checking your link…"),
       step === "checking" && err && h('div', { style: { ...note, color: "#E0776A" }, role: "alert" }, err),
       step === "form" && h('form', { onSubmit: save }, field("New password", pw, setPw), field("Type it again", pw2, setPw2),
@@ -1762,7 +1772,8 @@ function PasswordResetGate({ children }) {
       step === "done" && !othersOut && h('button', { style: button(false), type: "button", disabled: busy, onClick: retryOthers }, "Log Out Other Devices"),
       step === "failed" && h('div', { style: note, role: "status" }, "That email link has expired, was already used, or couldn't be checked. Try logging in. If you need a new link, tap Forgot password on the log in screen."),
       step === "closed" && h('div', { style: note, role: "status" }, "This password reset was closed in another tab, or its login ended. If you still need it, tap Forgot password on the log in screen."),
-      (step === "done" || step === "failed" || step === "closed") && h('button', { style: button(true), type: "button", onClick: () => setStep("off") }, "Continue to HIM.")));
+      step === "ended" && h('div', { style: note, role: "status" }, "Your password wasn't changed, and this device is logged out. We couldn't reach the server to confirm the reset ended there too."),
+      (step === "done" || step === "failed" || step === "closed" || step === "ended") && h('button', { style: button(true), type: "button", onClick: () => setStep("off") }, "Continue to HIM.")));
 }
 
 function mixHex(hex1, hex2, t) {
