@@ -6682,7 +6682,26 @@ function App() {
     }
     return true;
   };
-  const saveAndConfirm = async (key, next, shared, started) => {
+  // Saves still on their way, by key. Loading a player waits for these, or it could show the older copy and
+  // the next edit would then save that older copy over the newer one.
+  const openSaves = useRef({});
+  const openEdits = useRef({}); // profile edits still in line, by the player's key
+  const openCodeFix = useRef(null); // a parent code fix changes several players, so all of them wait for it
+  const savesDone = async (copyKey) => {
+    const waiting = () => [openCodeFix.current, openEdits.current[copyKey], openSaves.current[copyKey]].filter(Boolean);
+    for (let last = waiting(); last.length; last = waiting()) {
+      await Promise.all(last);
+      if (last.includes(openCodeFix.current)) openCodeFix.current = null;
+      if (last.includes(openEdits.current[copyKey])) delete openEdits.current[copyKey];
+      if (last.includes(openSaves.current[copyKey])) delete openSaves.current[copyKey];
+    }
+  };
+  const saveAndConfirm = (key, next, shared, started) => {
+    const save = writeAndConfirm(key, next, shared, started);
+    openSaves.current[`${shared ? "shared:" : ""}${key}`] = save;
+    return save;
+  };
+  const writeAndConfirm = async (key, next, shared, started) => {
     const copyKey = `${shared ? "shared:" : ""}${key}`;
     const turn = started || startSave(copyKey);
     try {
@@ -7702,6 +7721,7 @@ if (status !== "pending") {
     const read = async (key, isValid, empty, shared) => {
       const copyKey = `${shared ? "shared:" : ""}${key}`;
       try {
+        await savesDone(copyKey);
         const raw = await readRaw(key, shared);
         if (raw === null) return { value: empty, copyKey, raw };
         const value = JSON.parse(raw);
@@ -7972,7 +7992,7 @@ if (status !== "pending") {
     if (!isConfirmed("profile")) { if (!quiet) alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return Promise.resolve("failed"); }
     const gen = playerScope.gen, id = activeProfileId, key = pKey("player-profile");
     const live = () => gen === playerLoadGen.current;
-    if (!live()) return Promise.resolve("failed");
+    if (!live()) { if (!quiet) alert("This player was reloading, so that change wasn't saved. Please try it again."); return Promise.resolve("failed"); }
     const changes = (p, base) => (typeof p === "function" ? p(base) : p);
     const edit = { gen, patch };
     const turn = startSave(key);
@@ -8029,6 +8049,7 @@ if (status !== "pending") {
     };
     const queued = profileWrites.current.then(save).catch(() => "unknown");
     profileWrites.current = queued;
+    openEdits.current[key] = queued;
     return queued;
   };
   const persistProfile = (next) => {
@@ -8369,6 +8390,7 @@ if (status !== "pending") {
     // Takes its turn behind profile edits and parent sharing, and makes both wait for it.
     const step = Promise.all([profileWrites.current, shareWrites.current]).then(runCodeRepair).then(() => true, () => false);
     profileWrites.current = step;
+    openCodeFix.current = step;
     shareWrites.current = step;
     const fixed = await step;
     codeRepairBusy.current = false;
