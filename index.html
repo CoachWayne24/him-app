@@ -1783,6 +1783,13 @@ function PasswordResetGate({ children }) {
       (step === "done" || step === "failed" || step === "closed" || step === "ended") && h('button', { style: button(true), type: "button", onClick: () => setStep("off") }, "Continue to HIM.")));
 }
 
+// Gives back the earlier copy until the contents really change.
+function useSteady(value) {
+  const kept = useRef(value);
+  if (kept.current !== value && JSON.stringify(kept.current) !== JSON.stringify(value)) kept.current = value;
+  return kept.current;
+}
+
 function mixHex(hex1, hex2, t) {
   const c1 = parseInt(hex1.replace("#", ""), 16), c2 = parseInt(hex2.replace("#", ""), 16);
   const r1 = (c1 >> 16) & 255, g1 = (c1 >> 8) & 255, b1 = c1 & 255;
@@ -8410,6 +8417,10 @@ if (status !== "pending") {
   const isPro = EVERYTHING_FREE || previewTier === "pro" || previewTier === "elite" || isAdmin;
   const isElite = EVERYTHING_FREE || previewTier === "elite" || isAdmin;
 
+  // While saves are waiting, React can rebuild these as new copies with the same contents on every redraw. Going by the copy,
+  // this check set itself off again without end and froze the app, so it goes by the contents.
+  const steadyProfile = useSteady(profile), steadyLog = useSteady(completionLog), steadyHistory = useSteady(goalHistory);
+  const steadyGoal = useSteady(personalGoal), steadyIds = useSteady(mySubmissionIds), steadyVideos = useSteady(videoSubmissions);
   useEffect(() => {
     const turn = ++shareTurn.current; // an older snapshot stops as soon as a newer one starts
     setShareStatus({ done: false, ready: {} });
@@ -8485,7 +8496,7 @@ if (status !== "pending") {
       const stillTrue = await verified();
       if (turn === shareTurn.current && gen === playerLoadGen.current) setShareStatus({ done: true, ready: stillTrue ? ready : {} });
     })();
-  }, [profile, completionLog, goalHistory, personalGoal, mySubmissionIds, videoSubmissions, playerScope, shareCheck]);
+  }, [steadyProfile, steadyLog, steadyHistory, steadyGoal, steadyIds, steadyVideos, playerScope, shareCheck]);
 
   const linkStatus = (rawEmail) => {
     const email = String(rawEmail).trim().toLowerCase();
