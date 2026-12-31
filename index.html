@@ -2064,21 +2064,20 @@ function calendarRows(source, events, imported) {
   if (rows.length !== meta.length) throw new Error("This calendar couldn't be read safely. Nothing was added.");
   const plain = (v) => String(v || "").trim().replace(/\s+/g, " ").toLowerCase();
   const known = events.map((e) => ({ title: plain(e.title), at: Date.parse(e.start_time), place: plain(e.location) }));
+  // The file's own zone rules must agree with the real zone at this event's time.
+  const wrongZone = rows.map((r, i) => !!r.event && meta[i].zones.some((z) => { const blocks = zones.get(z); return blocks && fileZoneOffset(blocks, r.event.start) !== zoneOffset(zoneName(z), r.event.start); }));
+  // If any copy of an event can't be trusted, none of its copies can.
   const badIds = new Set();
-  meta.forEach((m, i) => { if (m.reason || rows[i].status === "conflict") m.uidValues.forEach((u) => u && badIds.add(u)); });
+  meta.forEach((m, i) => { if (m.reason || wrongZone[i] || rows[i].status === "conflict" || rows[i].status === "unsupported") m.uidValues.forEach((u) => u && badIds.add(u)); });
   return rows.map((r, i) => {
     const e = r.event, m = meta[i];
     const held = (why) => ({ status: "held", title: (e && e.title) || r.title || "Untitled event", why: CALENDAR_REASONS[why] || why });
     if (m.reason) return held(m.reason);
     if (r.status === "unsupported") return held(r.reason);
+    if (wrongZone[i]) return held("The file's time zone doesn't match the real one");
     if (m.uidValues.some((u) => badIds.has(u))) return held("Listed twice with different details");
     if (r.status === "duplicate") return { status: "duplicate", title: e.title, start: e.start, place: e.loc, why: "Listed twice in this file" };
     if (e.title.length > 200 || e.loc.length > 300) return held("Title or location is too long");
-    // The file's own zone rules must agree with the real zone at this event's time.
-    for (const z of m.zones) {
-      const blocks = zones.get(z);
-      if (blocks && fileZoneOffset(blocks, e.start) !== zoneOffset(zoneName(z), e.start)) return held("The file's time zone doesn't match the real one");
-    }
     const row = { uid: m.uidValues[0] || "", title: e.title, start: e.start, place: e.loc.trim() };
     const at = Date.parse(e.start), t = plain(e.title), day = new Date(at).toDateString();
     if (at < Date.now() - 3 * 60 * 60 * 1000) return { ...row, status: "past", why: "Already over" };
