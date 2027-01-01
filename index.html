@@ -43,7 +43,7 @@
 
 <script src="https://unpkg.com/react@18/umd/react.production.min.js" crossorigin="anonymous"></script>
 <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" crossorigin="anonymous"></script>
-<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.121.0/dist/umd/supabase.js" crossorigin="anonymous"></script>
 
 <script>
 // Free, zero-backend storage shim for HIM. — matches the same API the app already uses.
@@ -132,7 +132,34 @@ const { useState, useRef, useEffect, useCallback } = React;
 const SUPABASE_URL = "https://oqglqyqshlavcdhyxaba.supabase.co";
 const SUPABASE_ANON_KEY = "sb_publishable_9BJbOqlr7dk7VrvCpfjEoA_GoHSAlWT";
 const supabaseReady = SUPABASE_URL.startsWith("http") && SUPABASE_ANON_KEY.length > 20;
-const sb = supabaseReady ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY) : null;
+/* Password reset. An emailed link signs the person in before they've chosen a new password, so the app stays closed
+   until they finish or cancel. The link's contents are never shown or logged. */
+const RESET_KEY = "him_password_reset"; // survives a reload in the middle of a reset
+const emailLink = (() => {
+  const q = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+  if (q.get("error") || q.get("error_code")) return "failed";
+  return q.get("type") === "recovery" && q.get("access_token") ? "reset" : null;
+})();
+const resetFlag = (v) => { try { if (v === undefined) return localStorage.getItem(RESET_KEY); if (v) localStorage.setItem(RESET_KEY, v); else localStorage.removeItem(RESET_KEY); } catch (_) {} return null; };
+const resetWatch = { user: null, tell: null }; // user: the one login the server confirmed this reset is for, as loginKey gives it
+// Names one login: the account plus that login's own id, which stays the same when it's refreshed. Two links for one person are two logins.
+const loginKey = (session) => {
+  if (!session) return null;
+  let id = "";
+  try { id = JSON.parse(atob(session.access_token.split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))).session_id || ""; } catch (_) {}
+  return session.user.id + "|" + id;
+};
+// If this browser can't save the "reset in progress" mark, don't let it save the link's login either, or a reload would skip the reset.
+const canHoldReset = (() => { try { const k = RESET_KEY + "_test"; localStorage.setItem(k, "1"); const ok = localStorage.getItem(k) === "1"; localStorage.removeItem(k); return ok; } catch (_) { return false; } })();
+const sb = !supabaseReady ? null : emailLink === "reset" && !canHoldReset
+  ? window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: false } })
+  : window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+// Listen before anything else runs, so the link's own event can't be missed. Only the server-checked event opens the new-password form.
+if (sb) sb.auth.onAuthStateChange((event, session) => {
+  if (event === "PASSWORD_RECOVERY" && session) { resetFlag(loginKey(session)); resetWatch.user = loginKey(session); if (resetWatch.tell) resetWatch.tell("start"); }
+  // The login being reset ended, or someone else logged in from another tab: this reset can't go on.
+  else if (resetWatch.user && event !== "INITIAL_SESSION" && loginKey(session) !== resetWatch.user && resetWatch.tell) resetWatch.tell("lost");
+});
 
 function genInviteCode() {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"; // no 0/O/1/I to avoid confusion
@@ -1510,7 +1537,7 @@ const RANK_THEME = {
 =========================================================== */
 
 function AuthBox({ onAuthed, onSignedUp }) {
-  const [mode, setMode] = useState("login"); // login | signup
+  const [mode, setMode] = useState("login"); // login | signup | forgot
   const [fullName, setFullName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -1522,7 +1549,10 @@ function AuthBox({ onAuthed, onSignedUp }) {
     e.preventDefault();
     setErr(""); setMsg(""); setBusy(true);
     try {
-      if (mode === "signup") {
+      if (mode === "forgot") {
+        await requestPasswordReset(email);
+        setMsg(RESET_SENT);
+      } else if (mode === "signup") {
         if (!fullName.trim()) throw new Error("Enter your name.");
         if (password.length < 8) throw new Error("Password must be at least 8 characters.");
         const { data, error } = await sb.auth.signUp({
@@ -1548,7 +1578,7 @@ function AuthBox({ onAuthed, onSignedUp }) {
 
   return (
     React.createElement('div', { className: "card",}
-      , React.createElement('div', { className: "field-label", style: { marginBottom: 14 },}, mode === "login" ? "Log In" : "Create Account")
+      , React.createElement('div', { className: "field-label", style: { marginBottom: 14 },}, mode === "login" ? "Log In" : mode === "forgot" ? "Reset Password" : "Create Account")
       , React.createElement('form', { onSubmit: submit,}
         , mode === "signup" && (
           React.createElement('div', { className: "field",}
@@ -1560,19 +1590,197 @@ function AuthBox({ onAuthed, onSignedUp }) {
           , React.createElement('label', { className: "field-label",}, "Email")
           , React.createElement('input', { className: "text-input", type: "email", required: true, value: email, onChange: (e) => setEmail(e.target.value), placeholder: "you@email.com",} )
         )
-        , React.createElement('div', { className: "field",}
+        , mode !== "forgot" && React.createElement('div', { className: "field",}
           , React.createElement('label', { className: "field-label",}, "Password")
           , React.createElement('input', { className: "text-input", type: "password", required: true, minLength: 8, value: password, onChange: (e) => setPassword(e.target.value), placeholder: "At least 8 characters"   ,} )
         )
         , err && React.createElement('div', { className: "error-text",}, err)
         , msg && React.createElement('div', { className: "lock-note",}, msg)
-        , React.createElement('button', { className: "generate-btn", type: "submit", disabled: busy,}, busy ? "Please wait…" : mode === "login" ? "Log In" : "Create Account")
+        , React.createElement('button', { className: "generate-btn", type: "submit", disabled: busy,}, busy ? "Please wait…" : mode === "login" ? "Log In" : mode === "forgot" ? "Email Me a Reset Link" : "Create Account")
       )
-      , React.createElement('button', { className: "generate-btn secondary" , onClick: () => { setErr(""); setMsg(""); setMode(mode === "login" ? "signup" : "login"); },}
-        , mode === "login" ? "New here? Create an account" : "Already have an account? Log in"
+      , mode === "login" && React.createElement('button', { className: "generate-btn secondary", disabled: busy, onClick: () => { setErr(""); setMsg(""); setPassword(""); setMode("forgot"); },}, "Forgot password?")
+      , React.createElement('button', { className: "generate-btn secondary" , disabled: busy, onClick: () => { setErr(""); setMsg(""); setMode(mode === "login" ? "signup" : "login"); },}
+        , mode === "login" ? "New here? Create an account" : mode === "forgot" ? "Back to Log In" : "Already have an account? Log in"
       )
     )
   );
+}
+
+// The same words whether or not the email has an account, so this can't be used to find out who uses the app.
+const RESET_SENT = "If that email has an account, you'll get a reset link. It can take a few minutes, so check spam too. Only the newest link works. If nothing arrives, try again later or tell your coach.";
+async function requestPasswordReset(email) {
+  let error = null;
+  try { ({ error } = await sb.auth.resetPasswordForEmail(email.trim(), { redirectTo: window.location.origin + window.location.pathname })); } catch (ex) { error = ex; }
+  if (error && (!error.status || error.status >= 502)) throw new Error("We couldn't reach the server. Check your connection and try again.");
+}
+function PasswordResetGate({ children }) {
+  // off | checking | form | done | failed | closed | ended. Only a confirmed save, a confirmed log out, or the loss of the reset's own login ends the hold.
+  const [step, setStep] = useState(() => !sb ? "off" : resetWatch.user ? "form" : emailLink === "reset" || resetFlag() ? "checking" : emailLink === "failed" ? "failed" : "off");
+  const [pw, setPw] = useState("");
+  const [pw2, setPw2] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState("");
+  const [othersOut, setOthersOut] = useState(true); // did the server confirm other devices were logged out?
+  const [stillHere, setStillHere] = useState(true); // is that person still the one logged in on this device?
+  const [maybeSaved, setMaybeSaved] = useState(false); // the reset ended without knowing whether a new password was saved
+  const [serverEnded, setServerEnded] = useState(true); // did the server confirm a cancel?
+  const unclear = useRef(null); // the password from a save whose reply was lost
+  const saving = useRef(false);
+  const clearLink = () => { try { if (window.location.hash) window.history.replaceState(null, "", window.location.pathname + window.location.search); } catch (_) {} };
+  // Ends only its own reset. If a newer one has started, here or in another tab, that one keeps the app closed.
+  const finish = (next, mine = resetWatch.user) => {
+    if (resetWatch.user !== mine) return;
+    const held = resetFlag();
+    if (held && held !== mine) { resetWatch.user = held; if (resetWatch.tell) resetWatch.tell("start"); return; }
+    const unsure = !!unclear.current && next !== "done"; // a save went out and its answer never came back
+    setMaybeSaved(unsure);
+    if (unsure && next === "off") next = "ended";
+    resetFlag(null); resetWatch.user = null; unclear.current = null; setPw(""); setPw2(""); setErr(""); setStep(next);
+  };
+  const sessionUser = async () => { const { data, error } = await sb.auth.getSession(); if (error) throw error; return loginKey(data && data.session); };
+  useEffect(() => {
+    if (!sb) return;
+    let gone = false, timer = null;
+    // A login without its own id can't be told apart from another, so no password can be changed with it: log it out instead.
+    const refuseUnknown = () => {
+      const owner = resetWatch.user;
+      if (!owner || !owner.endsWith("|")) return false;
+      setStep("checking");
+      logOutHere(owner).then(({ here }) => { if (gone) return; if (here) { clearLink(); finish("failed", owner); } else setErr("We couldn't check this link. Close HIM. and open the link again."); });
+      return true;
+    };
+    const start = () => { clearTimeout(timer); ownRef.current = null; unclear.current = null; setPw(""); setPw2(""); setErr(""); if (!refuseUnknown()) setStep("form"); };
+    resetWatch.tell = (what) => { if (gone) return; if (what === "start") start(); else if (!saving.current) finish("closed"); };
+    if (step === "failed") clearLink();
+    if (step === "form") refuseUnknown();
+    // A reset already under way stays open, whatever a later link says.
+    const resume = async (otherwise) => {
+      let held = resetFlag(), now = null;
+      try { now = await sessionUser(); } catch (_) { if (held) { if (!gone) setErr("We couldn't check your login. Check your connection, then reopen HIM."); return; } }
+      if (gone || resetWatch.user) return;
+      clearLink();
+      if (held && now === held) { resetWatch.user = held; if (refuseUnknown()) return; setStep("form"); if (emailLink) setErr("That link didn't work, but the reset you already started is still open."); }
+      else { resetFlag(null); setStep(otherwise); }
+    };
+    if (step === "checking") {
+      if (emailLink === "reset") sb.auth.getSession().catch(() => null).then(() => { if (!gone && !resetWatch.user) timer = setTimeout(() => { if (!gone && !resetWatch.user) resume("failed"); }, 1500); });
+      else resume(emailLink === "failed" ? "failed" : "off");
+    }
+    // A reset started, finished or cancelled in another tab.
+    const other = (e) => {
+      if (e.key !== RESET_KEY) return;
+      if (e.newValue) { if (e.newValue !== resetWatch.user) { resetWatch.user = e.newValue; start(); } }
+      else if (!saving.current) { resetWatch.user = null; setPw(""); setPw2(""); setErr(""); setStep((v) => v === "form" || v === "checking" ? "off" : v); }
+    };
+    window.addEventListener("storage", other);
+    return () => { gone = true; clearTimeout(timer); resetWatch.tell = null; window.removeEventListener("storage", other); };
+  }, []);
+  // Every change goes through a second, private connection that holds only the reset's own login. It isn't saved or shared with
+  // other tabs, so a different login appearing on this device can't redirect a change to someone else's account.
+  const ownRef = useRef(null); // { user, client }
+  const ownLogin = async (owner) => {
+    if (ownRef.current && ownRef.current.user === owner) return ownRef.current.client;
+    const { data, error } = await sb.auth.getSession();
+    if (error) throw error;
+    const now = data && data.session;
+    if (!now || loginKey(now) !== owner) return null;
+    const client = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: RESET_KEY + "_" + Math.random().toString(36).slice(2) } });
+    const set = await client.auth.setSession({ access_token: now.access_token, refresh_token: now.refresh_token });
+    if (set.error) throw set.error;
+    if (!set.data || !set.data.user || set.data.user.id !== owner.split("|")[0]) return null; // the server's own answer, not the saved copy
+    ownRef.current = { user: owner, client };
+    return client;
+  };
+  // Reports success only when the server says so; a refusal comes back as an error rather than a throw.
+  const logOutOthers = async () => { try { const own = ownRef.current; if (!own) return false; const { error } = await own.client.auth.signOut({ scope: "others" }); return !error; } catch (_) { return false; } };
+  // Takes only the reset's login off this device. The look and the removal happen in one step, so a newer login is never the one removed.
+  // here: off this device. server: the server confirmed that login is over.
+  const logOutHere = async (owner) => {
+    let client = null, server = false;
+    try { client = await ownLogin(owner); } catch (_) {}
+    const key = sb.auth.storageKey;
+    try {
+      const saved = key && JSON.parse(localStorage.getItem(key) || "null");
+      if (saved && saved.user && loginKey(saved) === owner) localStorage.removeItem(key);
+    } catch (_) {}
+    if (client) { try { server = !(await client.auth.signOut({ scope: "local" })).error; } catch (_) {} } // end it on the server too, if it can be reached
+    ownRef.current = null;
+    try {
+      if ((await sessionUser()) === owner) await sb.auth.signOut({ scope: "local" }); // a login held only in memory
+      return { here: (await sessionUser()) !== owner, server };
+    } catch (_) { return { here: false, server }; }
+  };
+  const save = async (e) => {
+    e.preventDefault(); setErr("");
+    if (saving.current) return;
+    if (pw.length < 8) { setErr("Password must be at least 8 characters."); return; }
+    if (pw !== pw2) { setErr("Those passwords don't match."); return; }
+    const owner = resetWatch.user;
+    setBusy(true); saving.current = true;
+    try {
+      let own = null, stop = null;
+      try { own = owner && await ownLogin(owner); } catch (ex) { stop = ex; }
+      if (stop && (stop.name === "AuthSessionMissingError" || stop.status === 401 || stop.status === 403)) {
+        if ((await logOutHere(owner)).here) finish("failed", owner); else setErr("This reset has expired. Tap Cancel and ask for a new link.");
+        return;
+      }
+      if (stop) { setErr("We couldn't check your login, so nothing was changed. Try again."); return; }
+      if (!own || resetWatch.user !== owner) { finish("closed", owner); return; } // someone else is logged in now
+      let data = null, error = null;
+      try { ({ data, error } = await own.auth.updateUser({ password: pw })); } catch (ex) { error = ex; }
+      if (resetWatch.user !== owner) return; // a newer reset has started; its form is what's on screen
+      const code = error && error.code;
+      if ((!error && data && data.user && data.user.id === owner.split("|")[0]) || (code === "same_password" && unclear.current === pw)) {
+        const others = await logOutOthers();
+        // If a different person logged in on this device meanwhile, don't tell them they're the one logged in.
+        let here = null; try { here = await sessionUser(); } catch (_) {}
+        setStillHere(here === owner); setOthersOut(others);
+        finish("done", owner);
+      } else if (!error) { unclear.current = pw; setErr("We couldn't confirm that saved. Try again with the same password."); }
+      else if (code === "same_password") setErr("That's already your password. Choose a different one, or cancel and log in with it.");
+      else if (code === "weak_password") setErr("That password is too easy to guess. Try a longer one.");
+      else if (error.name === "AuthSessionMissingError" || error.status === 401 || error.status === 403) {
+        if ((await logOutHere(owner)).here) finish("failed", owner); else setErr("This reset has expired. Check your connection, then tap Cancel and ask for a new link.");
+      } else if (!error.status || error.status >= 500) { unclear.current = pw; setErr("We couldn't confirm that saved. Check your connection and try again with the same password."); }
+      else setErr("That wasn't saved. Please try again.");
+    } finally { saving.current = false; setBusy(false); }
+  };
+  const cancel = async () => {
+    setBusy(true); setErr(""); saving.current = true;
+    const owner = resetWatch.user;
+    const out = await logOutHere(owner);
+    saving.current = false; setBusy(false);
+    setServerEnded(out.server);
+    if (out.here) finish(out.server ? "off" : "ended", owner); else setErr("We couldn't cancel. Check your connection and try again.");
+  };
+  const retryOthers = async () => { setBusy(true); setOthersOut(await logOutOthers()); setBusy(false); };
+  if (step === "off") return children;
+  // The app's stylesheet loads with the app, which stays closed here, so this screen carries its own copy of the log in look.
+  const h = React.createElement, title = "'Anton', 'Arial Narrow', sans-serif", body = "'Inter', -apple-system, sans-serif";
+  const small = { fontFamily: "'Space Mono', monospace", fontSize: 11, fontWeight: 700, letterSpacing: "0.12em", textTransform: "uppercase", color: "#A7ABB3", display: "block" };
+  const button = (main) => ({ width: "100%", minHeight: 54, marginTop: 10, borderRadius: 16, fontFamily: title, fontSize: 16, letterSpacing: "0.03em", textTransform: "uppercase", cursor: "pointer", opacity: busy ? 0.6 : 1,
+    border: main ? "none" : "1px solid rgba(217,174,63,0.35)", background: main ? "linear-gradient(120deg, #F3DC9B, #C9CDD6 55%, #8E969E)" : "#0E0D0B", color: main ? "#14110A" : "#F1EDE4" });
+  const note = { fontFamily: body, fontSize: 15, lineHeight: 1.5, color: "#F1EDE4", marginBottom: 12 };
+  const field = (label, value, set) => h('label', { style: { ...small, marginBottom: 14 } }, label,
+    h('input', { type: "password", autoComplete: "new-password", required: true, value, onChange: (e) => set(e.target.value),
+      style: { display: "block", width: "100%", boxSizing: "border-box", marginTop: 8, padding: "12px 14px", minHeight: 44, borderRadius: 14, border: "1px solid rgba(217,174,63,0.6)", background: "#0E0D0B", color: "#F1EDE4", fontFamily: body, fontSize: 16 } }));
+  return h('div', { style: { maxWidth: 480, margin: "0 auto", boxSizing: "border-box", padding: "calc(env(safe-area-inset-top, 0px) + 40px) 20px 32px" } },
+    h('div', { style: { background: "#1A1813", border: "1px solid rgba(217,174,63,0.25)", borderRadius: 12, padding: 22 } },
+      h('h1', { style: { fontFamily: title, fontWeight: 400, fontSize: 24, lineHeight: 1.2, textTransform: "uppercase", color: "#D9AE3F", margin: "0 0 18px" } }, step === "done" ? "Password Changed" : step === "failed" ? "Link Didn't Work" : step === "closed" ? "Reset Closed" : step === "ended" ? "Logged Out Here" : "Choose a New Password"),
+      step === "checking" && h('div', { style: note, role: "status" }, "Checking your link…"),
+      step === "checking" && err && h('div', { style: { ...note, color: "#E0776A" }, role: "alert" }, err),
+      step === "form" && h('form', { onSubmit: save }, field("New password", pw, setPw), field("Type it again", pw2, setPw2),
+        err && h('div', { style: { ...note, color: "#E0776A" }, role: "alert" }, err),
+        h('button', { style: button(true), type: "submit", disabled: busy }, busy ? "Please wait…" : "Save New Password")),
+      step === "form" && h('button', { style: button(false), type: "button", disabled: busy, onClick: cancel }, "Cancel"),
+      step === "done" && h('div', { style: note, role: "status" }, (stillHere ? "You're logged in here. " : "Log in with the new password. ") + "If you open HIM. from your Home Screen, log in there with the new password."),
+      step === "done" && !othersOut && h('div', { style: { ...note, color: "#E0776A" }, role: "alert" }, "Your password is changed, but we couldn't confirm that your other devices were logged out."),
+      step === "done" && !othersOut && h('button', { style: button(false), type: "button", disabled: busy, onClick: retryOthers }, "Log Out Other Devices"),
+      step === "failed" && h('div', { style: note, role: "status" }, "That email link has expired, was already used, or couldn't be checked. Try logging in. If you need a new link, tap Forgot password on the log in screen."),
+      step === "closed" && h('div', { style: note, role: "status" }, "This password reset was closed in another tab, or its login ended. If you still need it, tap Forgot password on the log in screen."),
+      step === "ended" && h('div', { style: note, role: "status" }, (maybeSaved ? "This device is logged out." : "Your password wasn't changed, and this device is logged out.") + (serverEnded ? "" : " We couldn't reach the server to confirm the reset ended there too.")),
+      maybeSaved && (step === "ended" || step === "failed" || step === "closed") && h('div', { style: { ...note, color: "#E0776A" }, role: "alert" }, "Your new password may have been saved. Try logging in with the new one first, then the old one."),
+      (step === "done" || step === "failed" || step === "closed" || step === "ended") && h('button', { style: button(true), type: "button", onClick: () => setStep("off") }, "Continue to HIM.")));
 }
 
 // Gives back the earlier copy until the contents really change.
@@ -12792,7 +13000,7 @@ class HimErrorBoundary extends React.Component {
 }
 
 const root = ReactDOM.createRoot(document.getElementById("root"));
-root.render(React.createElement(HimErrorBoundary, null, React.createElement(App, null )));
+root.render(React.createElement(HimErrorBoundary, null, React.createElement(PasswordResetGate, null, React.createElement(App, null ))));
 </script>
 </body>
 </html>
