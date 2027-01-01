@@ -6930,8 +6930,12 @@ function App() {
   const [statDate, setStatDate] = useState(() => new Date().toISOString().slice(0, 10));
   const [personalGoal, setPersonalGoal] = useState(null);
   const [goalHistory, setGoalHistory] = useState([]);
-  const [goalDraft, setGoalDraft] = useState("");
-  const [goalTimeframeDays, setGoalTimeframeDays] = useState(28);
+  // What's typed but not saved belongs to one player, and waits for them if someone else's goals are opened.
+  const [goalDrafts, setGoalDrafts] = useState({});
+  const goalDraft = (goalDrafts[activeProfileId] || {}).text || "";
+  const goalTimeframeDays = (goalDrafts[activeProfileId] || {}).days || 28;
+  const setGoalField = (change) => setGoalDrafts((prev) => ({ ...prev, [activeProfileId]: { ...prev[activeProfileId], ...change } }));
+  const [goalStatus, setGoalStatus] = useState({}); // by player: { busy, note }
 
   const [userRole, setUserRole] = useRootAccountState(null); // fetched from profiles.role for the signed-in Supabase user
   const earnedBadges = computeBadges(completionLog, mySubmissionIds, goalHistory);
@@ -7960,24 +7964,77 @@ if (status !== "pending") {
     return {unlocked,view:receipt.view};
   };
 
-  const persistPersonalGoal = (next) => savePlayerData("goal", "personal-goal", next, setPersonalGoal);
-  const persistGoalHistory = (next) => savePlayerData("goal", "goal-history", next, setGoalHistory);
-  const setNewGoal = () => {
-    if (!goalDraft.trim()) { setError("Write down what you're working toward first."); return; }
+  // The same goal, not just the same words: a goal set again later is a different one.
+  const sameGoal = (a, b) => !!a && !!b && a.text === b.text && a.setDate === b.setDate && a.targetDate === b.targetDate;
+  // Runs one goal change at a time for a player, always working from what storage really holds. Nothing on screen
+  // changes until it's confirmed, and this player's goals don't reload until the whole change is over.
+  const changeGoal = (work) => {
+    const id = activeProfileId, gen = playerScope.gen, goalKey = pKey("personal-goal"), historyKey = pKey("goal-history");
+    const live = () => gen === playerLoadGen.current;
+    if (!live() || (goalStatus[id] || {}).busy) return;
+    if (!isConfirmed("goal")) { alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return; }
     setError("");
-    if (personalGoal) {
-      persistGoalHistory([{ ...personalGoal, endedAt: new Date().toISOString() }, ...goalHistory]);
-    }
-    const setDate = new Date().toISOString();
-    const targetDate = new Date();
-    targetDate.setDate(targetDate.getDate() + goalTimeframeDays);
-    persistPersonalGoal({ text: goalDraft.trim(), setDate, targetDate: targetDate.toISOString(), timeframeDays: goalTimeframeDays });
-    setGoalDraft("");
+    setGoalStatus((prev) => ({ ...prev, [id]: { busy: true } }));
+    // A save whose answer got lost still counts if storage has exactly what was sent.
+    const write = async (key, next) => {
+      if (await saveAndConfirm(key, next)) return true;
+      const raw = next === null ? null : JSON.stringify(next);
+      if ((await readRaw(key)) !== raw) return false;
+      savedCopies.current[key] = raw;
+      setShareCheck((n) => n + 1);
+      return true;
+    };
+    const run = async () => {
+      let note;
+      try {
+        const rawGoal = await readRaw(goalKey), rawHistory = await readRaw(historyKey);
+        const goal = rawGoal === null ? null : JSON.parse(rawGoal), history = rawHistory === null ? [] : JSON.parse(rawHistory);
+        if (!Array.isArray(history) || (goal !== null && (typeof goal !== "object" || Array.isArray(goal) || typeof goal.text !== "string"))) throw new Error("unreadable goal");
+        note = await work({ id, goal, history, write, goalKey, historyKey, show: (g, h) => { if (live()) { setPersonalGoal(g); setGoalHistory(h); } } });
+      } catch (e) { note = "We couldn't check this player's saved goals, so we can't be sure that went through. Please try again."; }
+      setGoalStatus((prev) => ({ ...prev, [id]: { note: note || "" } }));
+    };
+    const change = run();
+    openEdits.current[goalKey] = openEdits.current[historyKey] = change;
+  };
+  const setNewGoal = () => {
+    const text = goalDraft.trim(), days = goalTimeframeDays;
+    if (!text) { setError("Write down what you're working toward first."); return; }
+    changeGoal(async ({ id, goal, history, write, goalKey, show }) => {
+      // Already there: an earlier try went through after all, or it was set in another window. Never replace it.
+      if (goal) {
+        show(goal, history);
+        if (goal.text !== text || goal.timeframeDays !== days) return "This player already has a saved goal, so the new one wasn't added. What you typed is still here.";
+      } else {
+        const targetDate = new Date();
+        targetDate.setDate(targetDate.getDate() + days);
+        const next = { text, setDate: new Date().toISOString(), targetDate: targetDate.toISOString(), timeframeDays: days };
+        if (!(await write(goalKey, next))) return "Your goal wasn't saved. It's still typed here, so please try again.";
+        show(next, history);
+      }
+      // Clear only what was just saved, in case they kept typing.
+      setGoalDrafts((prev) => (((prev[id] || {}).text || "").trim() === text ? { ...prev, [id]: { days: prev[id].days } } : prev));
+    });
   };
   const clearGoalForNew = () => {
-    if (personalGoal) persistGoalHistory([{ ...personalGoal, endedAt: new Date().toISOString() }, ...goalHistory]);
-    persistPersonalGoal(null);
+    const shown = personalGoal;
+    changeGoal(async ({ goal, history, write, goalKey, historyKey, show }) => {
+      if (goal && !sameGoal(goal, shown)) { show(goal, history); return "This player's goal was changed in another window. Here's the saved one."; }
+      // The old goal goes into Past Goals first, and is only taken down once that's confirmed.
+      // If an earlier try got that far, it isn't added again.
+      let past = history;
+      if (!past.some((g) => sameGoal(g, shown))) {
+        past = [{ ...shown, endedAt: new Date().toISOString() }, ...history];
+        if (!(await write(historyKey, past))) return "That wasn't saved, so your goal is still here. Please try again.";
+      }
+      show(goal, past);
+      if (goal && !(await write(goalKey, null))) return "We couldn't finish that, so your goal is still here. Please try again.";
+      show(null, past);
+    });
   };
+  const goalNow = goalStatus[activeProfileId] || {};
+  // A goal that's still active isn't a past one yet, even if its copy is already saved there.
+  const pastGoals = goalHistory.filter((g) => g && g.text && !sameGoal(g, personalGoal));
 
   // Profile edits save only the fields that changed, one at a time, on top of what storage
   // really holds. An edit that failed is undone, so a later edit can never save it by accident.
@@ -11133,38 +11190,39 @@ if (status !== "pending") {
                 React.createElement('div', { className: "goal-card",}
                   , React.createElement('div', { className: "goal-text",}, "\"", personalGoal.text, "\"")
                   , React.createElement('div', { className: "goal-meta",}, goalDaysLeft, " day" , goalDaysLeft === 1 ? "" : "s", " left · set "    , new Date(personalGoal.setDate).toLocaleDateString())
-                  , React.createElement('button', { className: "small-btn", style: { marginTop: 10 }, onClick: clearGoalForNew,}, "SET A NEW GOAL"   )
+                  , React.createElement('button', { className: "small-btn", style: { marginTop: 10 }, disabled: !!goalNow.busy, onClick: clearGoalForNew,}, goalNow.busy ? "SAVING…" : "SET A NEW GOAL"   )
                 )
               ) : personalGoal && goalExpired ? (
                 React.createElement('div', { className: "goal-card",}
                   , React.createElement('div', { className: "goal-text",}, "\"", personalGoal.text, "\"")
                   , React.createElement('div', { className: "goal-meta win" ,}, "Goal period's up — how'd it go?"      )
-                  , React.createElement('button', { className: "generate-btn", style: { marginTop: 10 }, onClick: clearGoalForNew,}, "Set A New Goal"   )
+                  , React.createElement('button', { className: "generate-btn", style: { marginTop: 10 }, disabled: !!goalNow.busy, onClick: clearGoalForNew,}, goalNow.busy ? "Saving…" : "Set A New Goal"   )
                 )
               ) : (
                 React.createElement(React.Fragment, null
                   , React.createElement('div', { className: "field",}
                     , React.createElement('label', { className: "field-label",}, "What are you working toward?"    )
-                    , React.createElement('input', { className: "text-input", placeholder: "e.g. tighten my handle before tryouts"     , value: goalDraft, onChange: (e) => setGoalDraft(e.target.value),} )
+                    , React.createElement('input', { className: "text-input", placeholder: "e.g. tighten my handle before tryouts"     , value: goalDraft, onChange: (e) => setGoalField({ text: e.target.value }),} )
                   )
                   , React.createElement('div', { className: "field",}
                     , React.createElement('label', { className: "field-label",}, "Check back in"  )
                     , React.createElement('div', { className: "chip-row",}
                       , [14, 28, 42, 56, 84].map((d) => (
-                        React.createElement('button', { key: d, className: `chip ${goalTimeframeDays === d ? "active" : ""}`, onClick: () => setGoalTimeframeDays(d),}
+                        React.createElement('button', { key: d, className: `chip ${goalTimeframeDays === d ? "active" : ""}`, onClick: () => setGoalField({ days: d }),}
                           , d === 14 ? "2 wks" : d === 28 ? "4 wks" : d === 42 ? "6 wks" : d === 56 ? "8 wks" : "12 wks"
                         )
                       ))
                     )
                   )
-                  , React.createElement('button', { className: "generate-btn", onClick: setNewGoal,}, "Set Goal" )
+                  , React.createElement('button', { className: "generate-btn", disabled: !!goalNow.busy, onClick: setNewGoal,}, goalNow.busy ? "Saving…" : "Set Goal" )
                   , error && React.createElement('div', { className: "error-text",}, error)
                 )
               )
-              , goalHistory.length > 0 && (
+              , goalNow.note && React.createElement('div', { className: "error-text", role: "alert",}, goalNow.note)
+              , pastGoals.length > 0 && (
                 React.createElement('div', { style: { marginTop: 18 },}
                   , React.createElement('label', { className: "field-label",}, "Past Goals" )
-                  , goalHistory.slice(0, 5).map((g, i) => (
+                  , pastGoals.slice(0, 5).map((g, i) => (
                     React.createElement('div', { key: i, className: "lib-meta", style: { marginTop: 6 },}, "\"", g.text, "\" — set "   , new Date(g.setDate).toLocaleDateString())
                   ))
                 )
