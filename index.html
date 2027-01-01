@@ -7820,21 +7820,73 @@ if (status !== "pending") {
     setLibrary(next);
     try { await window.storage.set("drill-library", JSON.stringify(next), true); } catch (e73) {}
   };
-  const persistMyDrills = (next) => savePlayerData("myDrills", "my-drills", next, setMyDrills);
+  // A save whose answer got lost still counts if storage has exactly what was sent. Throws if storage can't be read.
+  const writeConfirmed = async (key, next) => {
+    if (await saveAndConfirm(key, next)) return true;
+    const raw = next === null ? null : JSON.stringify(next);
+    if ((await readRaw(key)) !== raw) return false;
+    savedCopies.current[key] = raw;
+    setShareCheck((n) => n + 1);
+    return true;
+  };
+  // Changes one thing in a player's plans, drills, schedule, program or stats. `change` takes the data and returns it with
+  // only that change made. It shows right away, but saves one at a time on top of what storage really holds. If a save
+  // fails, only that change is taken back, so a later one can never save it by accident or wipe out something older.
+  const dataEdits = useRef({}); // changes not settled yet, by key
+  const dataLines = useRef({}); // the last change in line, by key
+  const lastDataAlert = useRef(0);
+  const sayOnce = (text) => { if (Date.now() - lastDataAlert.current > 1500) alert(text); lastDataAlert.current = Date.now(); };
+  // after: another change that has to be saved first. If it isn't, this one is dropped. The caller says what happened.
+  const editPlayerData = (group, base, empty, setState, change, after) => {
+    if (!isConfirmed(group)) { alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return Promise.resolve(false); }
+    const gen = playerScope.gen, key = pKey(base);
+    const live = () => gen === playerLoadGen.current;
+    if (!live()) { alert("This player was reloading, so that change wasn't saved. Please try it again."); return Promise.resolve(false); }
+    const edit = { gen, change };
+    dataEdits.current[key] = [...(dataEdits.current[key] || []), edit];
+    setState((prev) => change(prev));
+    const run = async () => {
+      const wanted = !after || (await after);
+      while (trainingReceiptLocks.current.has(key)) await new Promise((done) => setTimeout(done, 50));
+      let saved = false, stored, checked = false;
+      try {
+        const raw = await readRaw(key), now = raw === null ? empty : JSON.parse(raw);
+        if (!now || typeof now !== "object" || Array.isArray(now) !== Array.isArray(empty)) throw new Error("unreadable");
+        stored = Array.isArray(empty) ? now : { ...empty, ...now };
+        const next = change(stored);
+        saved = wanted && await writeConfirmed(key, next);
+        if (saved) stored = next;
+        else if (wanted) { if ((await readRaw(key)) !== raw) throw new Error("changed"); savedCopies.current[key] = raw; setShareCheck((n) => n + 1); }
+        checked = true;
+      } catch (e) { saved = false; }
+      dataEdits.current[key] = dataEdits.current[key].filter((e) => e !== edit);
+      if (live()) {
+        if (checked) setState(dataEdits.current[key].filter((e) => e.gen === gen).reduce((all, e) => e.change(all), stored));
+        else setPlayerLoadTry((n) => n + 1); // can't tell what's stored, so load it again
+        if (!saved && !after) sayOnce(checked ? "That change wasn't saved, so it's been put back. Please try again." : "We couldn't check whether that change was saved. Here's what this player has saved now.");
+      }
+      return saved;
+    };
+    const line = (dataLines.current[key] || Promise.resolve()).then(run);
+    dataLines.current[key] = openEdits.current[key] = line;
+    return line;
+  };
+  const editMyDrills = (change) => editPlayerData("myDrills", "my-drills", [], setMyDrills, change);
   const duplicateDrillForMe = (drill) => {
     const copy = { ...drill, id: `mine-${uid()}`, isPersonal: true, sourceId: drill.id, name: `${drill.name} (My Copy)` };
-    persistMyDrills([copy, ...myDrills]);
+    editMyDrills((all) => [copy, ...all]);
   };
   const startEditMyDrill = (d) => setEditingMyDrill({ ...d });
   const cancelEditMyDrill = () => setEditingMyDrill(null);
   const saveMyDrill = () => {
     if (!editingMyDrill.name.trim()) return;
     const drill = { ...editingMyDrill, minutes: Number(editingMyDrill.minutes) || 5 };
-    persistMyDrills(myDrills.map((d) => (d.id === drill.id ? drill : d)));
-    setEditingMyDrill(null);
+    const sent = editingMyDrill;
+    // Stays open with what was typed until it's saved.
+    editMyDrills((all) => all.map((d) => (d.id === drill.id ? drill : d))).then((saved) => { if (saved) setEditingMyDrill((open) => (open === sent ? null : open)); });
   };
   const deleteMyDrill = (id) => {
-    persistMyDrills(myDrills.filter((d) => d.id !== id));
+    editMyDrills((all) => all.filter((d) => d.id !== id));
     if (editingMyDrill && editingMyDrill.id === id) setEditingMyDrill(null);
   };
   const persistStarterWorkouts = async (next) => {
@@ -7887,9 +7939,9 @@ if (status !== "pending") {
       return next;
     });
   };
-  const persistSavedPlans = (next) => savePlayerData("saved", "saved-plans", next, setSavedPlans);
-  const persistSchedule = (next) => savePlayerData("schedule", "weekly-schedule", next, setSchedule);
-  const persistProgram = (next) => savePlayerData("program", "training-program", next, setProgram);
+  const editSavedPlans = (change) => editPlayerData("saved", "saved-plans", [], setSavedPlans, change);
+  const editSchedule = (change) => editPlayerData("schedule", "weekly-schedule", {}, setSchedule, change);
+  const editProgram = (change, after) => editPlayerData("program", "training-program", DEFAULT_PROGRAM, setProgram, (all) => ({ ...all, ...(typeof change === "function" ? change(all) : change) }), after);
   const persistCompletionLog = (next) => savePlayerData("log", "completion-log", next, setCompletionLog);
   // Training receipts are append-only and confirmed before showing Saved/Logged.
   // A stale or unknown prior result is held, never blindly replayed.
@@ -7937,7 +7989,7 @@ if (status !== "pending") {
     document.title = brandLabel === "her" ? "Becoming Her." : "Becoming Him.";
   }, [brandLabel]);
 
-  const persistPlayerStats = (next) => savePlayerData("stats", "player-stats", next, setPlayerStats);
+  const editPlayerStats = (change) => editPlayerData("stats", "player-stats", [], setPlayerStats, change);
   const addStatEntry = () => {
     const preset = STAT_PRESETS.find((p) => p.key === statPreset);
     const label = statPreset === "custom" ? statCustomLabel.trim() : _optionalChain([preset, 'optionalAccess', _81 => _81.label]);
@@ -7945,11 +7997,15 @@ if (status !== "pending") {
     const key = statPreset === "custom" ? `custom:${label.toLowerCase().replace(/\s+/g, "-")}` : statPreset;
     if (!label || statValue === "" || isNaN(Number(statValue))) return;
     const entry = { uid: uid(), statKey: key, statLabel: label, unit: unit || "", value: Number(statValue), date: statDate };
-    persistPlayerStats([entry, ...playerStats]);
-    setStatValue("");
-    if (statPreset === "custom") { setStatCustomLabel(""); setStatCustomUnit(""); }
+    const sent = statValue;
+    // What was typed stays until it's saved.
+    editPlayerStats((all) => [entry, ...all]).then((saved) => {
+      if (!saved) return;
+      setStatValue((v) => (v === sent ? "" : v));
+      if (statPreset === "custom") { setStatCustomLabel((v) => (v === statCustomLabel ? "" : v)); setStatCustomUnit((v) => (v === statCustomUnit ? "" : v)); }
+    });
   };
-  const deleteStatEntry = (entryUid) => persistPlayerStats(playerStats.filter((e) => e.uid !== entryUid));
+  const deleteStatEntry = (entryUid) => editPlayerStats((all) => all.filter((e) => e.uid !== entryUid));
   const markComplete = async (drillsArr, minutesCompleted) => {
     const entry = { date: new Date().toISOString().slice(0, 10), minutes: minutesCompleted, drillCount: drillsArr.length, cats: drillsArr.map((d) => d.cat) };
     const v=trainingReceiptView.current,token=v.runner||v.plan||drillsArr;
@@ -7975,22 +8031,13 @@ if (status !== "pending") {
     if (!isConfirmed("goal")) { alert("This player's saved data isn't loaded, so nothing was changed. Please reload and try again."); return; }
     setError("");
     setGoalStatus((prev) => ({ ...prev, [id]: { busy: true } }));
-    // A save whose answer got lost still counts if storage has exactly what was sent.
-    const write = async (key, next) => {
-      if (await saveAndConfirm(key, next)) return true;
-      const raw = next === null ? null : JSON.stringify(next);
-      if ((await readRaw(key)) !== raw) return false;
-      savedCopies.current[key] = raw;
-      setShareCheck((n) => n + 1);
-      return true;
-    };
     const run = async () => {
       let note;
       try {
         const rawGoal = await readRaw(goalKey), rawHistory = await readRaw(historyKey);
         const goal = rawGoal === null ? null : JSON.parse(rawGoal), history = rawHistory === null ? [] : JSON.parse(rawHistory);
         if (!Array.isArray(history) || (goal !== null && (typeof goal !== "object" || Array.isArray(goal) || typeof goal.text !== "string"))) throw new Error("unreadable goal");
-        note = await work({ id, goal, history, write, goalKey, historyKey, show: (g, h) => { if (live()) { setPersonalGoal(g); setGoalHistory(h); } } });
+        note = await work({ id, goal, history, write: writeConfirmed, goalKey, historyKey, show: (g, h) => { if (live()) { setPersonalGoal(g); setGoalHistory(h); } } });
       } catch (e) { note = "We couldn't check this player's saved goals, so we can't be sure that went through. Please try again."; }
       setGoalStatus((prev) => ({ ...prev, [id]: { note: note || "" } }));
     };
@@ -8704,11 +8751,10 @@ if (status !== "pending") {
     setPlan([...entry.drills]); setPlanTitle(entry.title); setSummary(entry.summary);
     setNotesById(entry.notesById || {}); setPlanSaved(true); setPlanCompleted(false); setTab("auto");
   };
-  const deleteSavedPlan = (id) => persistSavedPlans(savedPlans.filter((p) => p.id !== id));
+  const deleteSavedPlan = (id) => editSavedPlans((all) => all.filter((p) => p.id !== id));
 
   const setDayPlan = (day, planId) => {
-    const next = { ...schedule, [day]: planId ? { source: "saved", planId } : null };
-    persistSchedule(next);
+    editSchedule((all) => ({ ...all, [day]: planId ? { source: "saved", planId } : null }));
   };
 
   const effectiveLevel = Math.min(3, program.baseLevel + Math.floor((program.week - 1) / 2));
@@ -8728,11 +8774,24 @@ if (status !== "pending") {
     const rotation = buildFocusRotation(program.focusAreas);
     const focusForDay = rotation[dayIndex % rotation.length];
     const drills = autoBuildPlan({ pool, level: effectiveLevel, focus: focusForDay, equipment: program.equipment, minutesTarget: program.minutesPerDay });
-    const next = { ...schedule, [day]: { source: "auto", title: `${day} Session`, drills } };
-    persistSchedule(next);
+    editSchedule((all) => ({ ...all, [day]: { source: "auto", title: `${day} Session`, drills } }));
   };
 
-  const autoFillWeek = () => {
+  // The program moves to the next week only once the new schedule is saved. If that second step fails, tapping again
+  // finishes it instead of filling the week a second time.
+  const fillingWeek = useRef({}); // by player: { busy } or { from } = that week is filled, but the program hasn't moved on
+  const autoFillWeek = async () => {
+    const id = activeProfileId, mine = fillingWeek.current[id] || {}, from = program.week, gen = playerScope.gen;
+    if (mine.busy) return;
+    // Both are lined up now, so they still finish for this player if someone else's page is opened.
+    const nextWeek = async (filled, after) => {
+      const moved = await editProgram((all) => ({ week: all.week === from ? from + 1 : all.week }), after);
+      if (!(await after)) { fillingWeek.current[id] = {}; return; }
+      fillingWeek.current[id] = moved ? {} : { from, schedule: JSON.stringify(filled) };
+      if (!moved && gen === playerLoadGen.current) alert("Your week is filled, but the program didn't move to the next week. Tap Auto-Fill Entire Week again to finish.");
+    };
+    fillingWeek.current[id] = { busy: true };
+    if (mine.from === from && mine.schedule === JSON.stringify(schedule)) { await nextWeek(schedule, Promise.resolve(true)); return; }
     const pool = getPool(program.ageGroup);
     const rotation = buildFocusRotation(program.focusAreas);
     const next = {};
@@ -8740,22 +8799,20 @@ if (status !== "pending") {
       const drills = autoBuildPlan({ pool, level: effectiveLevel, focus: rotation[i % rotation.length], equipment: program.equipment, minutesTarget: program.minutesPerDay });
       next[day] = { source: "auto", title: `${day} Session`, drills };
     });
-    persistSchedule(next);
-    persistProgram({ ...program, week: program.week + 1 });
+    await nextWeek(next, editSchedule(() => next));
   };
 
   const resetProgram = () => {
-    persistProgram({ ...program, week: 1 });
+    editProgram({ week: 1 });
   };
 
   const toggleProgramFocus = (id) => {
-    const next = program.focusAreas.includes(id) ? program.focusAreas.filter((x) => x !== id) : [...program.focusAreas, id];
-    persistProgram({ ...program, focusAreas: next });
+    const on = !program.focusAreas.includes(id);
+    editProgram((all) => ({ focusAreas: on ? [...all.focusAreas.filter((x) => x !== id), id] : all.focusAreas.filter((x) => x !== id) }));
   };
 
   const clearDay = (day) => {
-    const next = { ...schedule, [day]: null };
-    persistSchedule(next);
+    editSchedule((all) => ({ ...all, [day]: null }));
   };
 
   const viewScheduleDay = (day) => {
@@ -11107,14 +11164,14 @@ if (status !== "pending") {
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Starting Level" )
                 , React.createElement('div', { className: "chip-row",}
-                  , LEVELS.map((l) => React.createElement('button', { key: l.id, className: `chip ${program.baseLevel === l.id ? "active" : ""}`, onClick: () => persistProgram({ ...program, baseLevel: l.id }),}, l.label))
+                  , LEVELS.map((l) => React.createElement('button', { key: l.id, className: `chip ${program.baseLevel === l.id ? "active" : ""}`, onClick: () => editProgram({ baseLevel: l.id }),}, l.label))
                 )
               )
 
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Age Group" )
                 , React.createElement('div', { className: "chip-row",}
-                  , AGE_GROUPS.map((a) => React.createElement('button', { key: a.id, className: `chip ${program.ageGroup === a.id ? "active" : ""}`, onClick: () => persistProgram({ ...program, ageGroup: a.id }),}, a.label))
+                  , AGE_GROUPS.map((a) => React.createElement('button', { key: a.id, className: `chip ${program.ageGroup === a.id ? "active" : ""}`, onClick: () => editProgram({ ageGroup: a.id }),}, a.label))
                 )
               )
 
@@ -11129,14 +11186,14 @@ if (status !== "pending") {
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Equipment Available" )
                 , React.createElement('div', { className: "chip-row",}
-                  , EQUIP.map((e) => React.createElement('button', { key: e.id, className: `chip ${program.equipment === e.id ? "active" : ""}`, onClick: () => persistProgram({ ...program, equipment: e.id }),}, e.label))
+                  , EQUIP.map((e) => React.createElement('button', { key: e.id, className: `chip ${program.equipment === e.id ? "active" : ""}`, onClick: () => editProgram({ equipment: e.id }),}, e.label))
                 )
               )
 
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Minutes Per Day — "    , program.minutesPerDay, " min" )
                 , React.createElement('div', { className: "range-row",}
-                  , React.createElement('input', { type: "range", min: "5", max: "90", step: "5", value: program.minutesPerDay, onChange: (e) => persistProgram({ ...program, minutesPerDay: Number(e.target.value) }),} )
+                  , React.createElement('input', { type: "range", min: "5", max: "90", step: "5", value: program.minutesPerDay, onChange: (e) => editProgram({ minutesPerDay: Number(e.target.value) }),} )
                   , React.createElement('span', { className: "range-val",}, program.minutesPerDay, "m")
                 )
               )
@@ -11269,14 +11326,14 @@ if (status !== "pending") {
               , React.createElement('div', { className: "field", style: { marginTop: 22 },}
                 , React.createElement('label', { className: "field-label",}, "Daily Goal — "   , program.dailyGoalMinutes, " min" )
                 , React.createElement('div', { className: "range-row",}
-                  , React.createElement('input', { type: "range", min: "5", max: "90", step: "5", value: program.dailyGoalMinutes, onChange: (e) => persistProgram({ ...program, dailyGoalMinutes: Number(e.target.value) }),} )
+                  , React.createElement('input', { type: "range", min: "5", max: "90", step: "5", value: program.dailyGoalMinutes, onChange: (e) => editProgram({ dailyGoalMinutes: Number(e.target.value) }),} )
                   , React.createElement('span', { className: "range-val",}, program.dailyGoalMinutes, "m")
                 )
               )
               , React.createElement('div', { className: "field",}
                 , React.createElement('label', { className: "field-label",}, "Weekly Goal — "   , program.weeklyGoalDays, " days" )
                 , React.createElement('div', { className: "range-row",}
-                  , React.createElement('input', { type: "range", min: "1", max: "7", step: "1", value: program.weeklyGoalDays, onChange: (e) => persistProgram({ ...program, weeklyGoalDays: Number(e.target.value) }),} )
+                  , React.createElement('input', { type: "range", min: "1", max: "7", step: "1", value: program.weeklyGoalDays, onChange: (e) => editProgram({ weeklyGoalDays: Number(e.target.value) }),} )
                   , React.createElement('span', { className: "range-val",}, program.weeklyGoalDays, "d")
                 )
               )
