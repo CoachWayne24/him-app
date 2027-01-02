@@ -8569,29 +8569,35 @@ if (status !== "pending") {
     editSchedule((all) => ({ ...all, [day]: { source: "auto", title: `${day} Session`, drills } }));
   };
 
-  // The program moves to the next week only once the new schedule is saved. If that second step fails, tapping again
-  // finishes it instead of filling the week a second time.
-  const fillingWeek = useRef({}); // by player: { busy } or { from } = that week is filled, but the program hasn't moved on
+  // The program moves to the next week only once the new schedule is saved. The schedule keeps its fill's id and week, and
+  // the program remembers the last fill it moved on for. If they differ, that week is filled but not finished, even after
+  // the app was closed. Tapping again then only moves the program on and leaves every day as it is now.
+  const fillingWeek = useRef({}); // by player: true while a fill is being saved
   const autoFillWeek = async () => {
-    const id = activeProfileId, mine = fillingWeek.current[id] || {}, from = program.week, gen = playerScope.gen;
-    if (mine.busy) return;
-    // Both are lined up now, so they still finish for this player if someone else's page is opened.
-    const nextWeek = async (filled, after) => {
-      const moved = await editProgram((all) => ({ week: all.week === from ? from + 1 : all.week }), after);
-      if (!(await after)) { fillingWeek.current[id] = {}; return; }
-      fillingWeek.current[id] = moved ? {} : { from, schedule: JSON.stringify(filled) };
-      if (!moved && gen === playerLoadGen.current) alert("Your week is filled, but the program didn't move to the next week. Tap Auto-Fill Entire Week again to finish.");
-    };
-    fillingWeek.current[id] = { busy: true };
-    if (mine.from === from && mine.schedule === JSON.stringify(schedule)) { await nextWeek(schedule, Promise.resolve(true)); return; }
-    const pool = getPool(program.ageGroup);
-    const rotation = buildFocusRotation(program.focusAreas);
-    const next = {};
-    DAYS.forEach((day, i) => {
-      const drills = autoBuildPlan({ pool, level: effectiveLevel, focus: rotation[i % rotation.length], equipment: program.equipment, minutesTarget: program.minutesPerDay });
-      next[day] = { source: "auto", title: `${day} Session`, drills };
-    });
-    await nextWeek(next, editSchedule(() => next));
+    const id = activeProfileId, from = program.week, gen = playerScope.gen, last = schedule.fill;
+    if (fillingWeek.current[id]) return;
+    fillingWeek.current[id] = true;
+    const nextWeek = (fill, after) => editProgram((all) => (all.week === from && all.lastFill !== fill.id ? { week: from + 1, lastFill: fill.id } : {}), after);
+    let after = Promise.resolve(true), moved;
+    const finishing = !!last && last.week === from && last.id !== program.lastFill && DAYS.some((day) => schedule[day]);
+    if (finishing) moved = await nextWeek(last, after);
+    else {
+      const pool = getPool(program.ageGroup);
+      const rotation = buildFocusRotation(program.focusAreas);
+      const next = { fill: { id: uid(), week: from } };
+      DAYS.forEach((day, i) => {
+        const drills = autoBuildPlan({ pool, level: effectiveLevel, focus: rotation[i % rotation.length], equipment: program.equipment, minutesTarget: program.minutesPerDay });
+        next[day] = { source: "auto", title: `${day} Session`, drills };
+      });
+      // Both are lined up now, so they still finish for this player if someone else's page is opened.
+      after = editSchedule(() => next);
+      moved = await nextWeek(next.fill, after);
+    }
+    const filled = await after;
+    fillingWeek.current[id] = false;
+    if (gen !== playerLoadGen.current || !filled) return;
+    if (!moved) alert("Your week is filled, but the program didn't move to the next week. Tap Auto-Fill Entire Week again to finish.");
+    else if (finishing) alert("Your program moved to the next week. Your schedule stayed as it was.");
   };
 
   const resetProgram = () => {
