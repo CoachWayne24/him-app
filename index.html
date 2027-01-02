@@ -4073,7 +4073,7 @@ function TeamScheduleBuilder({ teamId, teamName, userId, library, markAsset }) {
   );
 }
 
-function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
+function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak, shareStats, onOpenSharing }) {
   const [rows, setRows] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [nameDraft, setNameDraft] = useState("");
@@ -4130,6 +4130,7 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
   React.useLayoutEffect(() => { alive.current=true; load(); return () => { alive.current=false; readTurn.current++; }; }, [load]);
 
   const syncProgress = async () => {
+    if (!shareStats) return;
     setSyncing(true);
     try {
       if (!await actualActor()) throw Error("Account changed. Refresh first.");
@@ -4140,6 +4141,20 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
       await load();
     } catch (ex) {
       alert(ex.message || "Could not sync your progress.");
+    } finally { setSyncing(false); }
+  };
+
+  // Clears what was sent before. Works whether sharing is on or off, and also for numbers sent with this account's kid code.
+  const removeProgress = async () => {
+    if (!window.confirm("Take this player's name, minutes and streak off the " + teamName + " leaderboard? Training saved on this phone isn't changed.")) return;
+    setSyncing(true);
+    try {
+      if (!await actualActor()) throw Error("Account changed. Refresh first.");
+      const { data, error } = await sb.from("team_members").update({ total_minutes: 0, training_streak: 0, player_name: null, stats_synced_at: null }).eq("team_id", teamId).eq("user_id", userId).select("user_id");
+      if (error || !Array.isArray(data) || data.length !== 1) throw Error("not confirmed");
+      await load();
+    } catch {
+      alert("We couldn't confirm the numbers were taken off. Please refresh and check.");
     } finally { setSyncing(false); }
   };
 
@@ -4190,13 +4205,19 @@ function LeaderboardPanel({ teamId, teamName, userId, myMinutes, myStreak }) {
         )
         , showSyncOptions && (
           React.createElement('div', { style: { marginTop: 14 },}
-            , React.createElement('div', { className: "field",}
-              , React.createElement('label', { className: "field-label",}, "Player's Name (shown on the leaderboard)"     )
-              , React.createElement('input', { className: "text-input", value: nameDraft, onChange: (e) => setNameDraft(e.target.value), placeholder: "e.g. Jayden" ,} )
+            , shareStats ? React.createElement(React.Fragment, null
+              , React.createElement('div', { className: "field",}
+                , React.createElement('label', { className: "field-label",}, "Player's Name (shown on the leaderboard)"     )
+                , React.createElement('input', { className: "text-input", value: nameDraft, onChange: (e) => setNameDraft(e.target.value), placeholder: "e.g. Jayden" ,} )
+              )
+              , React.createElement('div', { className: "lock-note", style: { marginBottom: 10 },}, "This device's totals right now: "     , myMinutes, " min logged · "    , myStreak, " day streak"  )
+              , React.createElement('button', { className: "generate-btn", disabled: syncing, onClick: syncProgress,}, syncing ? "Syncing…" : "Sync My Progress")
+            ) : React.createElement(React.Fragment, null
+              , React.createElement('div', { className: "lock-note", style: { marginBottom: 10 },}, "Sharing is off for this player, so nothing new is sent from this phone. Turn on \"Let Teammates See My Stats\" under Privacy to sync.")
+              , React.createElement('button', { className: "generate-btn secondary", onClick: onOpenSharing,}, "Go to Privacy")
             )
-            , React.createElement('div', { className: "lock-note", style: { marginBottom: 10 },}, "This device's totals right now: "     , myMinutes, " min logged · "    , myStreak, " day streak"  )
-            , React.createElement('button', { className: "generate-btn", disabled: syncing, onClick: syncProgress,}, syncing ? "Syncing…" : "Sync My Progress")
             , lastSynced && React.createElement('div', { className: "lock-note", style: { marginTop: 8 },}, "Last synced "  , new Date(lastSynced).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))
+            , lastSynced && React.createElement('button', { className: "small-btn", style: { marginTop: 8 }, disabled: syncing, onClick: removeProgress,}, "Take My Numbers Off the Leaderboard")
 
             , React.createElement('div', { style: { marginTop: 20, paddingTop: 16, borderTop: "1px solid #2A2118" },}
               , React.createElement('label', { className: "field-label", style: { marginBottom: 8 },}, "Let Your Kid Sync From Their Own Device"       )
@@ -8296,6 +8317,7 @@ if (status !== "pending") {
   };
 
   const [showPrivacySection, setShowPrivacySection] = useState(false);
+  const openSharing = () => { setShowProfileMenu(true); setShowPrivacySection(true); setTab("profile"); };
   const [showLinkedAccounts, setShowLinkedAccounts] = useState(false);
   const [showJoinTeam, setShowJoinTeam] = useState(false);
   const [teamJoinCode, setTeamJoinCode] = useState("");
@@ -11237,8 +11259,8 @@ if (status !== "pending") {
                 ) : (
                   React.createElement('div', { className: "card lock-card" ,}
                     , React.createElement('div', { className: "lock-title",}, "Sharing Is Off"  )
-                    , React.createElement('div', { className: "lock-body",}, "Turn on \"Let Teammates See My Stats\" in Edit Profile → Privacy first, then come back here to join your team's leaderboard."                     )
-                    , React.createElement('button', { className: "generate-btn secondary" , onClick: () => setTab("editprofile"),}, "Go to Edit Profile"   )
+                    , React.createElement('div', { className: "lock-body",}, "Turn on \"Let Teammates See My Stats\" under Privacy first, then come back here to join your team's leaderboard. If numbers were sent before, the parent or coach who made the code can take them off: log in, then Leaderboard → Sync Options."                     )
+                    , React.createElement('button', { className: "generate-btn secondary" , onClick: openSharing,}, "Go to Privacy"   )
                   )
                 )
                 , React.createElement('div', { className: "card lock-card" ,}
@@ -11264,7 +11286,7 @@ if (status !== "pending") {
                         , myTeams.map((t) => React.createElement('button', { key: t.id, className: `chip ${activeId === t.id ? "active" : ""}`, onClick: () => setActiveLeaderboardTeamId(t.id),}, t.name))
                       )
                     )
-                    , React.createElement(LeaderboardPanel, { key: JSON.stringify([gSession.user.id, activeTeamObj.id, activeTeamObj.role]), teamId: activeTeamObj.id, teamName: activeTeamObj.name, userId: gSession.user.id, myMinutes: totalMinutesLogged, myStreak: trainingStreak,} )
+                    , React.createElement(LeaderboardPanel, { key: JSON.stringify([gSession.user.id, activeTeamObj.id, activeTeamObj.role]), teamId: activeTeamObj.id, teamName: activeTeamObj.name, userId: gSession.user.id, myMinutes: totalMinutesLogged, myStreak: trainingStreak, shareStats: !!profile.shareStatsWithTeammates, onOpenSharing: openSharing,} )
                   )
                 );
               })()
